@@ -1,23 +1,32 @@
 #!/usr/bin/env python3
 """Agent board: messages, status lines and folder claims shared by every agent on this machine, whatever its harness.
 
-    agentboard.py post TO TEXT...          message one agent by board name, or all
-    agentboard.py inbox [--peek | --all]   your unread messages, one line each; marks them read unless --peek;
+    agentboard.py post TO TEXT... [--kind KIND]  message one agent by board name, or all
+    agentboard.py inbox [--kind KIND] [--peek | --all]   messages, one line each; marks them read unless --peek;
                                            --all shows the newest, read or not, for a session taking over a role
     agentboard.py read ID                  one message in full, with its replies; marks it read
     agentboard.py wait --as NAME           wait for unread messages without marking them read; timeout exits 3
     agentboard.py nudge NAME               print the recorded session and a resume command; never run it
+    agentboard.py record-append PATH --expect SHA256 --line-file FILE
+                                           compare and append one line to a shared text record; exit 4 on mismatch
+    agentboard.py record-head PATH         show the recorded digest and line count and compare to disk
     agentboard.py status TEXT...           what you are doing now; an agent silent for two hours shows as quiet
     agentboard.py claim PATH [--note TEXT] claim a folder or file before writing in it; refused while another
                                            agent holds an overlapping claim
     agentboard.py release PATH|ID          release your claim; another agent's needs --force --reason, recorded
+    agentboard.py release-stale [PATH|ID | --all] --reason TEXT
+                                           release recorded stale claims (14 days since the holder was last seen)
     agentboard.py done TEXT...             release all your active claims and set your status in one locked write
+    agentboard.py retire [NAME] [--reason TEXT]  take a name off the list of agents: your own (its claims are
+                                           released), or another's that holds no claim (--reason, recorded);
+                                           anything the name does on the board later brings it back
     agentboard.py check PATH               who holds PATH: exit 0 if free or yours, 1 if another agent holds it
     agentboard.py ack ID WORD              acknowledge a message with seen, thanks or noted; wakes no one
     agentboard.py close ID [--note TEXT]   mark a thread closed; a reply after it reopens the thread
-    agentboard.py clear FLAG --reason TEXT clear a model flag (a name in LEADS)
+    agentboard.py clear FLAG --reason TEXT clear a model flag (a name that leads)
     agentboard.py switch --hook            record a model switch from Claude Code's PostModelSwitch hook (stdin)
-    agentboard.py who | claims | log       agents with their status, active claims, recent events
+    agentboard.py who [--all] | claims | log  agents with their status (--all: retired names too), active claims,
+                                           recent events
     agentboard.py widget                   short text for the desktop widget
     agentboard.py serve [--port 7101]      read-only live page on 127.0.0.1
 
@@ -29,8 +38,10 @@ for the harness's process, so two sessions under one name can be told apart, and
 harness records them (session record, command line or configured default).
 `post`, `status`, `done`, `claim` and `close` take --check: count the text against its limit and write nothing.
 `inbox` also shows the pinned line from pinned.txt beside the board when it changes or once a day, acknowledgements
-and closed threads for you, and model flags. Standard library only."""
+and closed threads for you, and model flags. The `record` commands work on files inside the folder AGENTBOARD_RECORDS
+names, and on nothing while it is unset. Standard library only."""
 import argparse
+from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import hashlib
@@ -39,6 +50,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 import tomllib
@@ -50,12 +62,15 @@ HOME_ROOT = os.path.realpath(Path.home())
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,39}")
 LIMITS = {"text": 600, "status": 200, "note": 200, "reason": 200}
 QUIET = dt.timedelta(hours=2)
+CLAIM_STALE_DAYS = 14
+MESSAGE_KINDS = ("note", "question", "task", "result", "escalation")
 RECENT = dt.timedelta(hours=1)
 INBOX_MAX = 10
 PAGE_MESSAGE_LIMIT = 15
 FOLD_AFTER = dt.timedelta(days=1)
 PREVIEW = 160
 WAIT_TIMEOUT = 3
+RECORD_MISMATCH = 4
 WAIT_PREVIEW = 120
 PORT = 7101
 FRAME_ANCESTORS = "http://127.0.0.1:5280 http://localhost:5280"
@@ -66,7 +81,8 @@ HARNESSES = {"claude": "claude-code", "codex": "codex", "kimi": "kimi", "agy": "
 # The pinned line, acknowledgements, closed threads and the model flag
 PINNED, PINNED_EVERY = "pinned.txt", dt.timedelta(hours=24)  # shown when it changes, else once a day per seat
 ACK_WORDS = ("seen", "thanks", "noted")
-LEADS = ("lead",)  # the names whose inbox shows every seat's model flags, and who clear them; set your own
+LEADS = ("lead",)  # the names whose inbox shows every seat's model flags, and who clear them
+LEADS_FILE = "leads.txt"  # in the board folder: more names that lead, one a line
 INBOX_EXTRAS = 5  # acknowledgements, closes and flags shown per inbox, then a count
 MODEL_READER = 2  # events whose model came from the record reader below; only these raise flags
 DELIBERATE = ("command", "picker", "sdk", "resume")  # PostModelSwitch sources that raise no flag; `auto` raises one
@@ -83,6 +99,10 @@ class Refused(Exception):
     """A request the board turns down; the message says why."""
 
 
+class RecordMismatch(Refused):
+    """The comparison digest differed before a guarded append."""
+
+
 def board_dir() -> Path:
     return Path(os.environ.get("AGENTBOARD_DIR", DEFAULT_DIR))
 
@@ -95,11 +115,13 @@ def parse(ts: str) -> dt.datetime:
     return dt.datetime.fromisoformat(ts)
 
 
-def load(directory: Path | None = None) -> tuple[list[dict], int]:
+def load(directory: Path | None = None, *, guarded: bool = False) -> tuple[list[dict], int]:
     """Every well-formed event in file order, and the number of lines skipped as torn or malformed."""
     events, skipped = [], 0
     try:
-        with open((directory or board_dir()) / "board.jsonl", "rb") as f:
+        path = (directory or board_dir()) / "board.jsonl"
+        opener = plain_opener if guarded else None
+        with open(path, "rb", opener=opener) as f:
             for line in f:
                 try:
                     event = json.loads(line.decode("utf-8")) if line.endswith(b"\n") else None
@@ -115,10 +137,36 @@ def load(directory: Path | None = None) -> tuple[list[dict], int]:
     return events, skipped
 
 
+def write_events(directory: Path, events: list[dict], new: list[dict], *, guarded: bool = False) -> list[dict]:
+    """Finish a board write while its caller holds the board lock."""
+    if not new:
+        return []
+    first = max((e["id"] for e in events), default=0) + 1
+    ts = now().isoformat(timespec="seconds")
+    batch = [{"id": first + i, "ts": ts, **event} for i, event in enumerate(new)]
+    data = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in batch).encode()
+    opener = plain_opener if guarded else os.open
+    fd = opener(directory / "board.jsonl", os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            data = b"\n" + data
+        if os.write(fd, data) != len(data):
+            raise OSError("short write to the board")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if guarded:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return batch
+
+
 def append(event: dict, guard=None) -> tuple[dict, bool]:
-    """Append one event under the board's lock; return it with its id and time, and whether it was written.
-    `guard(events, event)` runs under the same lock: it raises Refused to turn the event down, or returns an existing
-    event, in which case nothing is written."""
+    """Append one event and return whether it is new. Run the guard under the board lock."""
     directory = board_dir()
     directory.mkdir(parents=True, exist_ok=True)
     with open(directory / "board.lock", "a") as lock:
@@ -127,19 +175,7 @@ def append(event: dict, guard=None) -> tuple[dict, bool]:
         existing = guard(events, event) if guard else None
         if existing:
             return existing, False
-        event = {"id": max((e["id"] for e in events), default=0) + 1, "ts": now().isoformat(timespec="seconds"), **event}
-        data = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-        fd = os.open(directory / "board.jsonl", os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            size = os.fstat(fd).st_size
-            if size and os.pread(fd, 1, size - 1) != b"\n":
-                data = b"\n" + data  # end a torn line first, so it stays one skipped line of its own
-            if os.write(fd, data) != len(data):
-                raise OSError("short write to the board")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    return event, True
+        return write_events(directory, events, [event])[0], True
 
 
 def processes(limit: int = 20) -> list[tuple[int, str, list[str]]]:
@@ -423,10 +459,40 @@ def ident(row: dict) -> str:
     return ", ".join(x for x in (row["harness"], tag(row["session"]), runs(row)) if x)
 
 
+def leads() -> tuple:
+    """The board names that lead: each sees every seat's open model flag and may clear one. The names in LEADS, plus
+    those in the board folder's leads.txt (one a line, `#` starts a comment). The file only adds. A name taken out of it
+    leads no longer, and a flag only that name had cleared is open again."""
+    try:
+        lines = (board_dir() / LEADS_FILE).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    more = [norm_name(line) for line in lines if not line.lstrip().startswith("#")]
+    return tuple(dict.fromkeys(list(LEADS) + [name for name in more if NAME_RE.fullmatch(name)]))
+
+
+def retired_names(events: list[dict]) -> dict:
+    """The board names that are retired, each with the time: a `retire` event takes a name off the list of agents,
+    and any later event from that name brings it back."""
+    gone = {}
+    for e in events:
+        gone.pop(e["from"], None)
+        if e["type"] == "retire":
+            gone[e.get("name")] = e["ts"]
+    return gone
+
+
+def norm_name(raw: str) -> str:
+    """A typed board name as it is stored: lower case, each run of spaces as one hyphen. So `Agent A`, `agent a`
+    and `agent-a` are one agent, and no two agents differ only by case or spacing."""
+    return re.sub(r"\s+", "-", raw.strip().lower())
+
+
 def me(args) -> str:
-    name = (args.as_name or os.environ.get("AGENTBOARD_NAME", "")).strip().lower()
+    name = norm_name(args.as_name or os.environ.get("AGENTBOARD_NAME", ""))
     if not NAME_RE.fullmatch(name):
-        raise Refused("give your board name with --as NAME or AGENTBOARD_NAME: up to 40 of a-z, 0-9, '.', '_', '-'")
+        raise Refused("give your board name with --as NAME or AGENTBOARD_NAME: up to 40 of a-z in either case, 0-9, '.', '_', '-' "
+                      "or spaces, starting with a letter or digit (stored in lower case, each space as '-')")
     return name
 
 
@@ -483,6 +549,26 @@ def active_claims(events: list[dict]) -> list[dict]:
         elif e["type"] == "release":
             claims.pop(e.get("claim"), None)
     return list(claims.values())
+
+
+def claim_statuses(events: list[dict], at: dt.datetime) -> list[dict]:
+    """A stale claim remains recorded. Its age is measured from its holder's last event."""
+    seen = {event["from"]: event["ts"] for event in events}
+    rows = []
+    for claim in active_claims(events):
+        try:
+            days = max(0, (at - parse(seen[claim["from"]])).days)
+        except (TypeError, ValueError, OverflowError):
+            days = None  # An unreadable last time supplies no grounds to expire a claim.
+        rows.append({**claim, "holder_days": days, "stale": days is not None and days >= CLAIM_STALE_DAYS})
+    return rows
+
+
+def stale_line(claim: dict) -> str:
+    days = claim["holder_days"]
+    unit = "day" if days == 1 else "days"
+    return (f"stale claim #{claim['id']} by {claim['from']} ({days} {unit} since last seen): "
+            f"{short(claim['path'])} (claimed {when(claim['ts'])}{noted(claim)})")
 
 
 def unread(events: list[dict], name: str) -> list[dict]:
@@ -564,14 +650,16 @@ def model_flags(events: list[dict]) -> list[dict]:
     name and session, from the events the record reader wrote (`model_reader` 2) whose model the seat itself gave
     (`model_from` declared, session or flags; never config):
     - a model unlike that session's previous one from the same source raises a `change` flag, "after a safeguard
-      stop" when the answer was served by another model than requested or the event's fallback was a refusal;
+      stop" when the answer was served by another model than requested or a refusal fallback record first appears
+      with it;
     - a fallback record not seen before raises a `change` flag from its original to its fallback model, unless an
       open flag of that session already ends at that model, which then takes the record;
     - a safeguard stop not seen before, with neither, raises the lighter `stopped` flag;
     - a fallback or stop timestamped before the board's first record-reader event raises nothing;
     - a `switch` (Claude Code's PostModelSwitch hook) starts the session's comparison afresh; from a source other
-      than a deliberate one it raises a `change` flag at once.
-    A flag's id is the id of the event that raised it; a `clear` from a LEADS name closes it. Every flag, oldest
+      than a deliberate one it raises a `change` flag at once. One from such a source whose input names no model
+      leaves the comparison as it was, so the session's next record is compared with the model before it.
+    A flag's id is the id of the event that raised it; a `clear` from a name that leads closes it. Every flag, oldest
     first, each with `cleared` ({by, at, reason}) or None."""
     first = next((e for e in events if e.get("model_reader") == MODEL_READER or e["type"] == "switch"), None)
     if first is None:
@@ -593,12 +681,14 @@ def model_flags(events: list[dict]) -> list[dict]:
         key = (e["from"], e.get("session"))
         if e["type"] == "clear":
             f = by_id.get(e.get("flag"))
-            if f and not f["cleared"] and e["from"] in LEADS:
+            if f and not f["cleared"] and e["from"] in leads():
                 f["cleared"] = {"by": e["from"], "at": e["ts"], "reason": e.get("reason")}
             continue
         if e["type"] == "switch":
-            prev.pop(key, None)
-            if e.get("source") not in DELIBERATE and isinstance(e.get("now"), str):
+            deliberate, named = e.get("source") in DELIBERATE, isinstance(e.get("now"), str)
+            if deliberate or named:
+                prev.pop(key, None)
+            if not deliberate and named:
                 new_flag(e, "change", e.get("was"), e["now"], False)
             continue
         model, source = e.get("model"), e.get("model_from")
@@ -615,7 +705,7 @@ def model_flags(events: list[dict]) -> list[dict]:
         new_stop = bool(stop) and stop not in seen_stop.setdefault(key, set()) and after_start(stop, start)
         if stop:
             seen_stop[key].add(stop)
-        refusal = bool(fallback) and fallback.get("trigger") == "refusal" and (new_fallback or fallback.get("fallbackModel") == model)
+        refusal = bool(fallback) and fallback.get("trigger") == "refusal" and new_fallback
         safeguard = bool(e.get("requested")) or refusal
         last = prev.get(key)
         if last and last[1] == source and last[0] != model:
@@ -656,10 +746,10 @@ def flag_words(f: dict) -> str:
     return f"{f['from'] or '?'} to {f['to']} since {when(f['since'])}" + (", after a safeguard stop" if f["safeguard"] else "")
 
 
-def agents(events: list[dict]) -> list[dict]:
+def agents(events: list[dict], retired: bool = False) -> list[dict]:
     """One row per board name, with the session it last used. `recent` lists the distinct sessions that used the name
     in the last hour, oldest first, and `sessions` counts them, so a role handed to a new session while the old one
-    still runs shows up."""
+    still runs shows up. Retired names are left out unless `retired` is set; each row says when it was retired."""
     rows, recent, hour = {}, {}, now() - RECENT
     for e in events:
         row = rows.setdefault(e["from"], {"name": e["from"], "harness": "?", "session": None, "model": None, "effort": None,
@@ -680,7 +770,10 @@ def agents(events: list[dict]) -> list[dict]:
         row["claims"] = [c["path"] for c in claims if c["from"] == row["name"]]
         row["recent"] = list(recent.get(row["name"], {}))
         row["sessions"] = len(row["recent"])
-    return sorted(rows.values(), key=lambda r: r["last"], reverse=True)
+    gone = retired_names(events)
+    for row in rows.values():
+        row["retired"] = gone.get(row["name"])
+    return sorted((r for r in rows.values() if retired or not r["retired"]), key=lambda r: r["last"], reverse=True)
 
 
 def when(ts: str) -> str:
@@ -709,21 +802,26 @@ def noted(event: dict) -> str:
     return f": {event['note']}" if event.get("note") else ""
 
 
+def message_kind(event: dict) -> str:
+    kind = event.get("kind")
+    return kind if kind in MESSAGE_KINDS else "note"
+
+
 def line(e: dict) -> str:
     text, more = flat(e["text"]), ""
     if len(text) > PREVIEW:
         text, more = text[:PREVIEW].rstrip(), f" [+{len(e['text']) - PREVIEW} chars: read {e['id']}]"
     reply = f" re #{e['re']}" if e.get("re") else ""
-    return f"#{e['id']} {when(e['ts'])} {e['from']} > {e['to']}{reply}: {text}{more}"
+    return f"#{e['id']} {when(e['ts'])} [{message_kind(e)}] {e['from']} > {e['to']}{reply}: {text}{more}"
 
 
 def cmd_post(args):
-    to = args.to.strip().lower()
+    to = norm_name(args.to)
     if to != "all" and not NAME_RE.fullmatch(to):
         raise Refused(f"{args.to!r} is not a board name; use an agent's name or all")
     if args.check:
         return checked(args.text, "text")
-    event = {**base(args, "msg"), "to": to, "text": text_of(args.text, "text")}
+    event = {**base(args, "msg"), "to": to, "text": text_of(args.text, "text"), "kind": args.kind}
     if args.re:
         event["re"] = args.re
 
@@ -733,6 +831,8 @@ def cmd_post(args):
 
     event, _ = append(event, guard)
     print(f"posted #{event['id']} to {to}")
+    if to in retired_names(load()[0]):
+        print(f"note: {to} is retired, so nobody reads that inbox; anything {to} does on the board brings the name back")
 
 
 def shown_before(events: list[dict], name: str, key: str) -> set:
@@ -752,7 +852,7 @@ def inbox_extras(events: list[dict], name: str) -> list[tuple[str, str, list]]:
     flagged = [(f["id"], f"flag {f['id']}: {f['name']}'s model {flag_words(f)}" if f["kind"] == "change"
                 else f"flag {f['id']}: a safeguard stopped {f['name']}'s response at {stamp(f['stopped'] or f['since'])}, "
                      "model unchanged") for f in open_flags(events)
-               if name in LEADS or f["name"] == name]
+               if name in leads() or f["name"] == name]
     rows = []
     for key, plural, items in (("acks", "acknowledgements", acks), ("closes", "closed threads", closes),
                                ("flags", "model flags", flagged)):
@@ -765,19 +865,24 @@ def cmd_inbox(args):
     name = me(args)
     events = load()[0]
     said = pinned()
+    matches = lambda event: args.kind is None or message_kind(event) == args.kind
     if args.all:
         if said:
             print(f"Pinned: {said}")
-        recent = [e for e in events if e["type"] == "msg" and e.get("to") in (name, "all") and e["from"] != name]
-        print("\n".join(line(e) for e in recent[-INBOX_MAX:]) if recent else f"no messages for {name}")
+        recent = [e for e in events if e["type"] == "msg" and e.get("to") in (name, "all")
+                  and e["from"] != name and matches(e)]
+        kind_label = f" {args.kind}" if args.kind else ""
+        print("\n".join(line(e) for e in recent[-INBOX_MAX:])
+              if recent else f"no{kind_label} messages for {name}")
         return
     due = said is not None and pinned_due(events, name, said, now())
     if due:
         print(f"Pinned: {said}")
-    waiting = unread(events, name)
+    waiting = [e for e in unread(events, name) if matches(e)]
     shown = waiting[:INBOX_MAX]
     if not waiting:
-        print("no unread messages")
+        kind_label = f" {args.kind}" if args.kind else ""
+        print(f"no unread{kind_label} messages")
     for e in shown:
         print(line(e))
     if len(waiting) > len(shown):
@@ -804,11 +909,12 @@ def cmd_read(args):
     if not msg:
         raise Refused(f"there is no message #{args.id}")
     reply = f", reply to #{msg['re']}" if msg.get("re") else ""
-    print(f"#{msg['id']} {when(msg['ts'])} from {msg['from']} ({msg.get('harness', '?')}) to {msg['to']}{reply}")
+    print(f"#{msg['id']} {when(msg['ts'])} [{message_kind(msg)}] from {msg['from']} "
+          f"({msg.get('harness', '?')}) to {msg['to']}{reply}")
     print(msg["text"])
     replies = [e for e in events if e["type"] == "msg" and e.get("re") == msg["id"]]
     if replies:
-        print("replies: " + ", ".join(f"#{e['id']} from {e['from']}" for e in replies))
+        print("replies: " + ", ".join(f"#{e['id']} from {e['from']} [{message_kind(e)}]" for e in replies))
     for e in events:
         if e["type"] == "ack" and e.get("msg") == msg["id"]:
             print(f"acknowledged: {e.get('word')} by {e['from']} {when(e['ts'])}")
@@ -861,7 +967,7 @@ def cmd_wait(args):
                 if waiting:
                     for event in waiting:
                         read = shlex.join(["agentboard", "read", str(event["id"]), "--as", name])
-                        print(f"#{event['id']} {event['ts']} {event['from']}: "
+                        print(f"#{event['id']} {event['ts']} [{message_kind(event)}] {event['from']}: "
                               f"{flat(event['text'])[:WAIT_PREVIEW]} | {read}")
                     return 0
         except OSError as exc:
@@ -873,7 +979,7 @@ def cmd_wait(args):
 
 
 def cmd_nudge(args):
-    name = args.name.strip().lower()
+    name = norm_name(args.name)
     if not NAME_RE.fullmatch(name):
         raise Refused(f"{args.name!r} is not a board name")
     try:
@@ -914,39 +1020,316 @@ def cmd_status(args):
     print(f"status set for {event['from']}")
 
 
-def cmd_done(args):
-    if args.check:
-        return checked(args.text, "status")
-    status = {**base(args, "status"), "text": text_of(args.text, "status")}
+def append_batch(make) -> list[dict]:
+    """Append several events in one locked write. The maker can refuse under the same lock."""
     directory = board_dir()
     directory.mkdir(parents=True, exist_ok=True)
     with open(directory / "board.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         events, _ = load(directory)
-        claims = [c for c in active_claims(events) if c["from"] == status["from"]]
+        return write_events(directory, events, make(events))
+
+
+def plain_opener(path, flags, mode=0o600, *, dir_fd=None):
+    """Open a plain, singly linked file without following its final component."""
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Refused("use a plain file with no additional links")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def record_path(raw: str) -> tuple[Path, Path, str]:
+    """The board's folder, the record's real path, and the path it is logged under. Records are files inside the folder
+    that AGENTBOARD_RECORDS names. It has no default, so these commands touch nothing until a person has chosen one."""
+    setting = os.environ.get("AGENTBOARD_RECORDS", "")
+    if not setting:
+        raise Refused("set AGENTBOARD_RECORDS to the folder that holds your shared records")
+    named = Path(setting).expanduser()
+    root = named.resolve()
+    if not named.is_absolute() or not root.is_dir():
+        raise Refused("AGENTBOARD_RECORDS must be the absolute path of a folder that exists")
+    named = Path(os.path.abspath(named))
+    directory = Path(canonical(str(board_dir())))
+    supplied = Path(raw).expanduser()
+    if ".." in supplied.parts or not raw.isprintable():
+        raise Refused("use a plain record path without parent steps or control characters")
+    target = Path(os.path.abspath(supplied))
+    if target.is_relative_to(named):
+        target = root / target.relative_to(named)
+    if not target.is_relative_to(root) or target == root:
+        raise Refused("record path is outside the folder AGENTBOARD_RECORDS names")
+    if target.is_relative_to(directory) or target.name.endswith(".lock"):
+        raise Refused("the board's own files and lock files are not records")
+    return directory, target, str(target)
+
+
+@contextmanager
+def plain_parent(target: Path):
+    """Walk the parent with directory descriptors so a link cannot redirect a write."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(target.anchor, flags)
+    try:
+        for part in target.parent.parts[1:]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def file_identity(info) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def record_bytes(parent: int, name: str, *, writable: bool = False) -> tuple[bytes, os.stat_result]:
+    fd = plain_opener(name, os.O_RDWR if writable else os.O_RDONLY, dir_fd=parent)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        data = stream.read()
+        if file_identity(info) != file_identity(os.fstat(fd)):
+            raise Refused("record changed during the read")
+        return data, info
+
+
+def read_append_line(filename: str) -> bytes:
+    path = Path(filename).expanduser()
+    with open(path, "rb", opener=plain_opener) as stream:
+        data = stream.read()
+    if not data:
+        raise Refused("the line file is empty")
+    if data.endswith(b"\n"):
+        data = data[:-1].removesuffix(b"\r")
+    text = record_text(data)
+    if (text and text.splitlines() != [text]) or "\x00" in text:
+        raise Refused("the line file must contain one line without an embedded line break")
+    return data
+
+
+def record_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Refused("use a UTF-8 text record and line file") from exc
+
+
+def record_mark(data: bytes) -> dict:
+    return {"sha256": hashlib.sha256(data).hexdigest(), "lines": data.count(b"\n")}
+
+
+def compare_record(data: bytes, expected: str) -> dict:
+    mark = record_mark(data)
+    if mark["sha256"] != expected:
+        raise RecordMismatch(f"digest differs. Expected {expected}, found {mark['sha256']}.")
+    return mark
+
+
+@contextmanager
+def record_lock(path, *, parent=None):
+    fd = plain_opener(path, os.O_RDWR | os.O_CREAT, dir_fd=parent)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def staged_record(parent: int, data: bytes, original: os.stat_result):
+    name = ".record-append-" + os.urandom(12).hex()
+    fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if (original.st_uid, original.st_gid) != (os.geteuid(), os.fstat(fd).st_gid):
+                os.fchown(fd, original.st_uid, original.st_gid)
+            os.fchmod(fd, stat.S_IMODE(original.st_mode))
+            stream.write(data)
+            stream.flush()
+            os.fsync(fd)
+        yield name
+    finally:
+        try:
+            os.unlink(name, dir_fd=parent)
+        except FileNotFoundError:
+            pass  # A successful replace consumed the temporary name.
+
+
+def record_history(events: list[dict], path: str) -> tuple[dict | None, dict | None]:
+    latest, pending = None, None
+    for event in events:
+        if event.get("path") != path or not all(isinstance(event.get(key), dict)
+                                                and {"sha256", "lines"} <= event[key].keys()
+                                                for key in ("before", "after")):
+            continue
+        if event["type"] == "record_prepare":
+            pending = event
+        elif event["type"] in ("record_append", "record_resolution"):
+            if event["type"] == "record_append":
+                latest = event
+            if pending and event.get("intent") == pending["id"]:
+                pending = None
+    return latest, pending
+
+
+def record_result(actor: dict, prepared: dict, observed: dict) -> dict:
+    if observed == prepared["after"]:
+        outcome, kind = "committed", "record_append"
+    else:
+        outcome = "unchanged" if observed == prepared["before"] else "unverified"
+        kind = "record_resolution"
+    return {**actor, "type": kind, "writer": prepared["from"], "intent": prepared["id"],
+            "path": prepared["path"], "before": prepared["before"], "after": prepared["after"], "outcome": outcome}
+
+
+def record_still_same(parent: int, target: Path, original: os.stat_result, before_bytes: bytes):
+    # Reopen from the root to verify that the name still refers to the held directory.
+    with plain_parent(target) as check:
+        expected_parent, checked_parent = os.fstat(parent), os.fstat(check)
+        if (expected_parent.st_dev, expected_parent.st_ino) != (checked_parent.st_dev, checked_parent.st_ino):
+            raise Refused("the record folder changed during the append")
+    current, info = record_bytes(parent, target.name, writable=True)
+    if file_identity(info) != file_identity(original) or current != before_bytes:
+        raise Refused("record changed during the append. The file was not replaced.")
+
+
+def cmd_record_append(args):
+    expected = args.expect.lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise Refused("the expected digest must be a 64-digit SHA-256")
+    directory, target, label = record_path(args.path)
+    name = me(args)
+    try:
+        item = read_append_line(args.line_file)
+        with plain_parent(target) as parent:
+            # A plain stale request does not even create a lock file.
+            compare_record(record_bytes(parent, target.name, writable=True)[0], expected)
+            directory.mkdir(parents=True, exist_ok=True)
+            with record_lock(target.name + ".lock", parent=parent), record_lock(directory / "board.lock"):
+                original, info = record_bytes(parent, target.name, writable=True)
+                before = compare_record(original, expected)
+                if (original and not original.endswith(b"\n")) or "\x00" in record_text(original):
+                    raise Refused("the existing text file must end at a newline boundary")
+                events, _ = load(directory, guarded=True)
+                for claim in claim_statuses(events, now()):
+                    if not claim["stale"] and claim["from"] != name and overlaps(claim["path"], str(target)):
+                        raise Refused(f"record is covered by an active claim from {claim['from']}")
+                actor = base(args, "record_prepare")
+                replacement = original + item + (b"\r\n" if original.endswith(b"\r\n") else b"\n")
+                after = record_mark(replacement)
+                _, pending = record_history(events, label)
+                with staged_record(parent, replacement, info) as staged:
+                    record_still_same(parent, target, info, original)
+                    outcomes = [record_result(actor, pending, before)] if pending else []
+                    intent = {**actor, "path": label, "before": before, "after": after}
+                    written = write_events(directory, events, outcomes + [intent], guarded=True)
+                    record_still_same(parent, target, info, original)
+                    os.replace(staged, target.name, src_dir_fd=parent, dst_dir_fd=parent)
+                    os.fsync(parent)
+                    completed = write_events(directory, events + written,
+                                             [record_result(actor, written[-1], after)], guarded=True)[0]
+    except OSError as exc:
+        raise Refused(f"could not complete the guarded append. Inspect record-head before retrying. {exc.strerror or exc}") from exc
+    print(f"appended #{completed['id']} to {short(label)}: {after['sha256']}, {after['lines']} lines")
+    return 0
+
+
+def cmd_record_head(args):
+    directory, target, label = record_path(args.path)
+    try:
+        events, _ = load(directory, guarded=True)
+    except OSError as exc:
+        raise Refused(f"cannot read the board's recorded head: {exc.strerror or exc}") from exc
+    last, pending = record_history(events, label)
+    if last:
+        expected = last["after"]
+        print(f"last recorded #{last['id']} for {short(label)}: {expected['sha256']}, {expected['lines']} lines")
+    else:
+        print(f"no completed append recorded for {short(label)}")
+    try:
+        with plain_parent(target) as parent:
+            current = record_mark(record_bytes(parent, target.name)[0])
+    except (OSError, Refused):
+        print("on disk: cannot verify the recorded file")
+        current = None
+    if pending:
+        relation = "matches the proposed result" if current == pending["after"] else (
+            "matches the original" if current == pending["before"] else "could not confirm either digest")
+        print(f"unresolved append #{pending['id']}: the file {relation}")
+        for name in ("before", "after"):
+            mark = pending[name]
+            title = "original" if name == "before" else "proposed"
+            print(f"  {title}: {mark['sha256']}, {mark['lines']} lines")
+    if current is None:
+        return 1
+    if last and current == last["after"]:
+        print("on disk: matches the last recorded digest and line count")
+        return int(pending is not None)
+    if last:
+        print(f"on disk: differs from the last recorded head ({current['sha256']}, {current['lines']} lines)")
+    else:
+        print(f"on disk: {current['sha256']}, {current['lines']} lines")
+    return 1
+
+
+def cmd_done(args):
+    if args.check:
+        return checked(args.text, "status")
+    status = {**base(args, "status"), "text": text_of(args.text, "status")}
+    claims = []
+
+    def make(events):
+        claims.extend(c for c in active_claims(events) if c["from"] == status["from"])
         batch = [{**status, "type": "release", "claim": c["id"], "path": c["path"]} for c in claims]
         for release in batch:
             del release["text"]
-        batch.append(status)
-        first = max((e["id"] for e in events), default=0) + 1
-        ts = now().isoformat(timespec="seconds")
-        batch = [{"id": first + i, "ts": ts, **event} for i, event in enumerate(batch)]
-        data = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in batch).encode()
-        fd = os.open(directory / "board.jsonl", os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            size = os.fstat(fd).st_size
-            if size and os.pread(fd, 1, size - 1) != b"\n":
-                data = b"\n" + data
-            if os.write(fd, data) != len(data):
-                raise OSError("short write to the board")
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        return batch + [status]
+
+    append_batch(make)
     for claim in claims:
         print(f"released #{claim['id']} {short(claim['path'])}")
     if not claims:
         print(f"no active claims for {status['from']}")
     print(f"status set for {status['from']}: {status['text']}")
+
+
+def cmd_retire(args):
+    name = me(args)
+    target = norm_name(args.name) if args.name else name
+    if not NAME_RE.fullmatch(target):
+        raise Refused(f"{args.name!r} is not a board name")
+    if target != name and not args.reason.strip():
+        raise Refused("retiring another agent's name needs --reason, which is recorded")
+    reason = text_of([args.reason], "reason") if args.reason.strip() else ""
+    event, claims, already = base(args, "retire"), [], []
+
+    def make(events):
+        if not any(e["from"] == target for e in events):
+            raise Refused(f"no agent named {target} has used the board")
+        if target in retired_names(events):
+            already.append(target)
+            return []
+        held = [c for c in active_claims(events) if c["from"] == target]
+        if target != name and held:
+            # Another agent's claim is released by the one command made for it, with a reason. Retiring a name is no
+            # second way to do that.
+            raise Refused(f"{target} holds {len(held)} active claim{'s' if len(held) != 1 else ''}: release them "
+                          "first, with release ID --force --reason; retire the name after that")
+        claims.extend(held)
+        batch = [{**event, "type": "release", "claim": c["id"], "path": c["path"]} for c in claims]
+        return batch + [{**event, "name": target, **({"reason": reason} if reason else {})}]
+
+    append_batch(make)
+    if already:
+        print(f"{target} is retired already")
+        return
+    for claim in claims:
+        print(f"released #{claim['id']} {short(claim['path'])}")
+    print(f"retired {target}: off the list of agents until it uses the board again")
 
 
 def cmd_claim(args):
@@ -959,19 +1342,38 @@ def cmd_claim(args):
     if args.note:
         event["note"] = text_of([args.note], "note")
 
-    def guard(events, ev):
-        for c in active_claims(events):
-            if not overlaps(c["path"], ev["path"]):
-                continue
-            if c["from"] == ev["from"]:
-                if c["path"] == ev["path"]:
-                    return c
-                continue
-            raise Refused(f"{short(ev['path'])} overlaps {short(c['path'])}, claimed by {c['from']} "
-                          f"(#{c['id']}, {when(c['ts'])}{noted(c)}); post to {c['from']} or choose another folder")
+    stale = []
+    existing = None
+    refreshed = False
 
-    event, written = append(event, guard)
-    print(f"{'claimed' if written else 'already yours:'} #{event['id']} {short(event['path'])}")
+    def make(events):
+        nonlocal existing, refreshed
+        hits = [c for c in claim_statuses(events, now()) if overlaps(c["path"], event["path"])]
+        stale.extend(c for c in hits if c["stale"])
+        blocker = next((c for c in hits if not c["stale"] and c["from"] != event["from"]), None)
+        if blocker:
+            c = blocker
+            report = [f"{short(event['path'])} overlaps {short(c['path'])}, claimed by {c['from']} "
+                      f"(#{c['id']}, {when(c['ts'])}{noted(c)}). Post to {c['from']} or choose another folder."]
+            raise Refused("\n".join(report + [stale_line(c) for c in stale]))
+        existing = next((c for c in hits if c["path"] == event["path"] and c["from"] == event["from"]), None)
+        if existing:
+            if existing["stale"]:
+                refreshed = True
+                seen = {key: value for key, value in event.items() if key not in ("path", "note")}
+                return [{**seen, "type": "status", "text": f"Refreshed claim #{existing['id']}"}]
+            return []
+        return [event]
+
+    written = append_batch(make)
+    claim = existing or written[0]
+    action = "refreshed" if refreshed else ("already yours:" if existing else "claimed")
+    print(f"{action} #{claim['id']} {short(claim['path'])}")
+    remaining = [c for c in stale if not written or c["from"] != event["from"]]
+    for claim in remaining:
+        print(stale_line(claim))
+    if written and remaining:
+        print("For exclusive cover, use release-stale with a reason before the former holder returns.")
 
 
 def cmd_release(args):
@@ -982,7 +1384,7 @@ def cmd_release(args):
 
     def guard(events, ev):
         claims = active_claims(events)
-        if target.isdigit():
+        if target.isdecimal():
             match = [c for c in claims if c["id"] == int(target)]
         else:
             match = [c for c in claims if c["path"] == canonical(target)]
@@ -1001,16 +1403,53 @@ def cmd_release(args):
     print(f"released #{event['claim']} {short(event['path'])}")
 
 
+def cmd_release_stale(args):
+    reason = text_of([args.reason], "reason")
+    event = base(args, "release")
+    if args.all == bool(args.target):
+        raise Refused("give one stale claim id or path, or use --all")
+    target = args.target.lstrip("#") if args.target else ""
+    if not args.all and not target:
+        raise Refused("give a claim id or a path, not only a hash sign")
+    path = canonical(args.target) if target and not target.isdecimal() else None
+
+    def make(events):
+        claims = claim_statuses(events, now())
+        if not args.all:
+            matches = [c for c in claims if c["path"] == path or (path is None and c["id"] == int(target))]
+            if not matches:
+                raise Refused("no recorded claim matches the target")
+            claims = [c for c in matches if c["stale"]]
+            if not claims:
+                raise Refused("the matching claim is not stale")
+            if len(claims) > 1:
+                raise Refused("several stale claims cover this exact path. Give a claim id.")
+        return [{**event, "claim": c["id"], "path": c["path"], "holder": c["from"], "reason": reason,
+                 "stale": True, "holder_days": c["holder_days"]} for c in claims if c["stale"]]
+
+    released = append_batch(make)
+    for item in released:
+        print(f"released stale claim #{item['claim']} by {item['holder']}: {short(item['path'])}")
+    if not released:
+        print("no stale claims to release")
+
+
 def cmd_check(args):
-    name = (args.as_name or os.environ.get("AGENTBOARD_NAME", "")).strip().lower()
+    name = norm_name(args.as_name or os.environ.get("AGENTBOARD_NAME", ""))
     path = canonical(args.path)
-    hits = [c for c in active_claims(load()[0]) if overlaps(c["path"], path)]
-    if not hits:
-        print(f"free: no claim covers {short(path)}")
-        return 0
+    hits = [c for c in claim_statuses(load()[0], now()) if overlaps(c["path"], path)]
+    current = []
     for c in hits:
-        print(f"claimed by {c['from']} (#{c['id']}, {when(c['ts'])}): {short(c['path'])}{noted(c)}")
-    return 0 if name and all(c["from"] == name for c in hits) else 1
+        if c["stale"]:
+            print(stale_line(c))
+        else:
+            current.append(c)
+            print(f"claimed by {c['from']} (#{c['id']}, {when(c['ts'])}): {short(c['path'])}{noted(c)}")
+    if not current:
+        scope = "current claim" if hits else "claim"
+        print(f"free: no {scope} covers {short(path)}")
+        return 0
+    return 0 if name and all(c["from"] == name for c in current) else 1
 
 
 def cmd_ack(args):
@@ -1065,8 +1504,8 @@ def cmd_close(args):
 
 def cmd_clear(args):
     name = me(args)
-    if name not in LEADS:
-        raise Refused(f"only {' or '.join(LEADS)} clears a model flag")
+    if name not in leads():
+        raise Refused(f"only {' or '.join(leads())} clears a model flag")
     reason = text_of([args.reason], "reason")
     event = {**base(args, "clear"), "flag": args.flag, "reason": reason}
 
@@ -1118,31 +1557,46 @@ def cmd_switch(args):
 
 
 def cmd_who(args):
-    rows = agents(load()[0])
-    if not rows:
+    events = load()[0]
+    every = agents(events, retired=True)
+    stale = {}
+    for claim in claim_statuses(events, now()):
+        if claim["stale"]:
+            stale.setdefault(claim["from"], []).append(claim)
+    hidden = [] if args.all else [r for r in every if r["retired"]]
+    rows = [r for r in every if args.all or not r["retired"]]
+    if not every:
         print("no agents on the board yet")
     for r in rows:
-        quiet = ", QUIET" if r["quiet"] else ""
+        quiet = (", QUIET" if r["quiet"] else "") + (f", RETIRED {when(r['retired'])}" if r["retired"] else "")
         claims = f", claims {len(r['claims'])}" if r["claims"] else ""
         twice = (f", {r['sessions']} sessions in the last hour ({', '.join(tag(s) for s in r['recent'])}): check only "
                  f"one acts as {r['name']}") if r["sessions"] > 1 else ""
         flag = f", MODEL {flag_words(r['flag'])} (flag {r['flag']['id']})," if r["flag"] else ""
         print(f"{r['name']} ({ident(r)}){flag} seen {ago(r['last'])}{quiet}{claims}{twice}: "
               f"{r['status'] or 'no status'}")
+        for claim in stale.get(r["name"], []):
+            print("  " + stale_line(claim))
+    if hidden:
+        print(f"{len(hidden)} retired {'name' if len(hidden) == 1 else 'names'} not shown: agentboard who --all")
 
 
 def cmd_claims(args):
-    claims = active_claims(load()[0])
+    claims = claim_statuses(load()[0], now())
     if not claims:
         print("no active claims")
     for c in claims:
-        print(f"#{c['id']} {short(c['path'])}: {c['from']}, since {when(c['ts'])}{noted(c)}")
+        if c["stale"]:
+            print(stale_line(c))
+        else:
+            print(f"#{c['id']} {short(c['path'])}: {c['from']}, since {when(c['ts'])}{noted(c)}")
 
 
 def cmd_log(args):
     events, skipped = load()
     for e in events[-args.n:]:
-        print(json.dumps(e, ensure_ascii=False))
+        entry = {**e, "kind": message_kind(e)} if e["type"] == "msg" else e
+        print(json.dumps(entry, ensure_ascii=False))
     if skipped:
         print(f"{skipped} torn or malformed lines skipped")
 
@@ -1165,7 +1619,7 @@ def cmd_widget(args):
                         f"{flat(r['status']) or 'no status'}"))
     if quiet_count:
         out.append(clip(f"Agent quiet: {quiet_count}"))
-    claims = active_claims(events)
+    claims = claim_statuses(events, at)
     fresh = [c for c in claims if not older_than_day(c["ts"], at)]
     older_count = len(claims) - len(fresh)
     out += [clip(f"Owns  {c['from']}: {short(c['path'])}") for c in fresh[: args.lines]]
@@ -1173,6 +1627,10 @@ def cmd_widget(args):
         out.append(clip(f"Owns  {len(fresh) - args.lines} more: agentboard.py claims"))
     if older_count:
         out.append(clip(f"Owns  older claims: {older_count}"))
+    stale = [c for c in claims if c["stale"]]
+    if stale:
+        longest = max(c["holder_days"] for c in stale)
+        out.append(clip(f"Owns  stale: {len(stale)}, longest since last seen {longest} d"))
     print("\n".join(out))
 
 
@@ -1218,7 +1676,8 @@ def threads(msgs: list[dict]) -> list[dict]:
         for who in (e["from"], e.get("to")):
             if who and who not in t["people"]:
                 t["people"].append(who)
-        t["msgs"].append({k: e[k] for k in ("id", "ts", "from", "to", "re", "text") if k in e})
+        t["msgs"].append({**{k: e[k] for k in ("id", "ts", "from", "to", "re", "text") if k in e},
+                          "kind": message_kind(e)})
     newest = sorted(groups.values(), key=lambda t: t["order"], reverse=True)[:THREADS_SHOWN]
     for t in newest:
         del t["order"]
@@ -1275,16 +1734,17 @@ def state(limit: int = 60) -> dict:
     return {"generated": at.isoformat(timespec="seconds"),
             "folding": {"message_limit": PAGE_MESSAGE_LIMIT, "age_seconds": int(FOLD_AFTER.total_seconds())},
             "messages": [{**pick(e, ("id", "ts", "from", "to", "re", "text", "harness")), "session": tag(e.get("session")),
-                          "acks": acks.get(e["id"], []), "thread_closed": closed.get(e["id"], {}).get("closed")}
+                          "kind": message_kind(e), "acks": acks.get(e["id"], []),
+                          "thread_closed": closed.get(e["id"], {}).get("closed")}
                          for e in reversed(msgs)],
             "agents": [{**pick(r, ("name", "harness", "last", "status", "status_ts", "quiet", "claims", "sessions")),
                         "session": tag(r["session"]), "recent": [tag(s) for s in r["recent"]], "runs": runs(r),
                         "folded": older_than_day(r["last"], at), "flag": public_flag(r["flag"])}
                        for r in agents(events)],
-            "claims": [{**pick(c, ("id", "ts", "from", "path", "note")),
+            "claims": [{**pick(c, ("id", "ts", "from", "path", "note", "stale", "holder_days")),
                         "folded": older_than_day(c["ts"], at),
                         "age_seconds": max(0, int((at - parse(c["ts"])).total_seconds()))}
-                       for c in active_claims(events)],
+                       for c in claim_statuses(events, at)],
             "skipped_lines": skipped,
             "now_epoch": at.timestamp(),
             "mode": told[-1] if told and told[-1]["kind"] != "resume" else None,
@@ -1348,6 +1808,7 @@ function svg(tag, attrs) {
 }
 const fmt = ts => {
   const d = new Date(ts);
+  if (isNaN(d)) return String(ts).slice(0, 19);
   return d.toDateString() === new Date().toDateString()
     ? d.toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'})
     : d.toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
@@ -1361,7 +1822,8 @@ const age = seconds => seconds < 3600 ? Math.floor(seconds / 60) + ' min'
 const since = seconds => seconds < 90 ? Math.round(seconds) + ' s' : age(seconds);
 const TYPES = ['msg', 'read', 'status', 'claim', 'release'];
 const LABEL = {msg: 'messages', read: 'reads', status: 'status lines', claim: 'claims', release: 'releases',
-  ack: 'acknowledgements', close: 'thread closes', clear: 'flag clears', switch: 'model switches'};
+  ack: 'acknowledgements', close: 'thread closes', clear: 'flag clears', switch: 'model switches', retire: 'retirements',
+  record_prepare: 'append intents', record_append: 'record appends', record_resolution: 'append resolutions'};
 const MODE = {hold: 'HOLD', quiet: 'QUIET WINDOW', stop: 'EVERYTHING STOPS', resume: 'RESUME'};
 const theme = new URLSearchParams(location.search).get('theme');
 if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
@@ -1460,7 +1922,7 @@ function messageBody(m) {
   head.append(who, el('span', 'side', fmt(m.ts) + ' · #' + m.id));
   d.append(head);
   const acked = (Array.isArray(m.acks) ? m.acks : []).map(a => a.word + ' by ' + a.by);
-  const meta = [m.session ? 'session ' + m.session : '', m.re ? 'reply to #' + m.re : '', ...acked,
+  const meta = [m.kind || 'note', m.session ? 'session ' + m.session : '', m.re ? 'reply to #' + m.re : '', ...acked,
     m.thread_closed ? 'thread closed' : ''].filter(Boolean).join(' · ');
   if (meta) d.append(el('div', 'meta', meta));
   d.append(el('div', 'text', m.text));
@@ -1537,12 +1999,16 @@ function claims(s) {
     part.style.width = Math.max(3, Math.min(1, c.age_seconds / 86400) * 100) + '%';
     bar.append(part);
     li.append(head, el('div', 'path', place(c.path)), bar);
+    if (c.stale) li.append(el('div', 'meta', 'Stale · holder last seen ' + c.holder_days
+      + (c.holder_days === 1 ? ' day ago' : ' days ago')));
     if (c.note) li.append(el('div', 'meta', c.note));
     return li;
   };
   fill('claims', s.claims.filter(c => !c.folded).map(claimCard), s.claims.length ? '' : 'No claims');
   fold('older-claims', s.claims.filter(c => c.folded).map(claimCard), 'Claims older than a day');
-  $('claims-hint').textContent = s.claims.length + ' open · the bar fills over a day';
+  const stale = s.claims.filter(c => c.stale).length;
+  $('claims-hint').textContent = s.claims.length + ' open' + (stale ? ' · ' + stale + ' stale' : '')
+    + ' · the bar fills over a day';
 }
 function notices() {
   fill('notices', S.notices.map(n => {
@@ -1796,8 +2262,10 @@ def main(argv=None) -> int:
     p.add_argument("to")
     p.add_argument("text", nargs="+")
     p.add_argument("--re", type=int, help="the message this replies to")
+    p.add_argument("--kind", choices=MESSAGE_KINDS, default="note", help="message kind (default: note)")
     p.add_argument("--check", action="store_true", help="count the text against its limit and write nothing")
     p = command("inbox", cmd_inbox, "your unread messages")
+    p.add_argument("--kind", choices=MESSAGE_KINDS, help="show only this message kind")
     p.add_argument("--peek", action="store_true", help="leave them unread")
     p.add_argument("--all", action="store_true", help="the newest messages for you, read or not, without marking them; "
                    "for a session taking over a role")
@@ -1812,6 +2280,11 @@ def main(argv=None) -> int:
         p = command(name, func, help_text)
         p.add_argument("text", nargs="+")
         p.add_argument("--check", action="store_true", help="count the text against its limit and write nothing")
+    p = command("record-append", cmd_record_append, "append one line at an expected digest")
+    p.add_argument("path")
+    p.add_argument("--expect", "--expected-sha256", required=True, help="SHA-256 of the current file (mismatch exits 4)")
+    p.add_argument("--line-file", required=True, help="UTF-8 file with one line and optional final newline")
+    command("record-head", cmd_record_head, "compare disk with the last recorded append").add_argument("path")
     p = command("claim", cmd_claim, "claim a folder or file before writing in it")
     p.add_argument("path")
     p.add_argument("--note", help="what you are doing there")
@@ -1820,6 +2293,10 @@ def main(argv=None) -> int:
     p.add_argument("target")
     p.add_argument("--force", action="store_true", help="release another agent's claim (needs --reason)")
     p.add_argument("--reason", default="")
+    p = command("release-stale", cmd_release_stale, "release only stale claims, with a recorded reason")
+    p.add_argument("target", nargs="?", help="exact path or claim id")
+    p.add_argument("--all", action="store_true", help="release all stale claims")
+    p.add_argument("--reason", required=True)
     command("check", cmd_check, "who holds a path").add_argument("path")
     p = command("ack", cmd_ack, "acknowledge a message with seen, thanks or noted; wakes no one")
     p.add_argument("id", type=number)
@@ -1828,12 +2305,15 @@ def main(argv=None) -> int:
     p.add_argument("id", type=number, help="any message of the thread")
     p.add_argument("--note", help="how it ended")
     p.add_argument("--check", action="store_true", help="count the note against its limit and write nothing")
-    p = command("clear", cmd_clear, "clear a model flag (a name in LEADS)")
+    p = command("clear", cmd_clear, "clear a model flag (a name that leads)")
     p.add_argument("flag", type=number)
     p.add_argument("--reason", required=True, help="why it is cleared, recorded")
     p = command("switch", cmd_switch, "record a model switch from Claude Code's PostModelSwitch hook (stdin)")
     p.add_argument("--hook", action="store_true", help="read the hook's input on stdin")
-    command("who", cmd_who, "agents with their status")
+    command("who", cmd_who, "agents with their status").add_argument("--all", action="store_true", help="retired names too")
+    p = command("retire", cmd_retire, "take a name off the list of agents (your own with its claims; another's only without claims)")
+    p.add_argument("name", nargs="?", default="", help="the board name to retire (default: your own)")
+    p.add_argument("--reason", default="", help="why; needed for another agent's name, and recorded")
     command("claims", cmd_claims, "active claims")
     command("log", cmd_log, "recent events").add_argument("-n", type=int, default=20)
     command("widget", cmd_widget, "short text for the desktop widget").add_argument("--lines", type=int, default=4)
@@ -1843,7 +2323,7 @@ def main(argv=None) -> int:
         return args.func(args) or 0
     except Refused as exc:
         print(f"agentboard: {exc}", file=sys.stderr)
-        return 1
+        return RECORD_MISMATCH if isinstance(exc, RecordMismatch) else 1
 
 
 if __name__ == "__main__":

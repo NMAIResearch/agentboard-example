@@ -52,6 +52,149 @@ class AgentBoardTest(unittest.TestCase):
         self.assertEqual(self.board("inbox", name="agent_b").stdout.strip(), "no unread messages")
         self.assertEqual(self.board("inbox", name="agent_a").stdout.strip(), "no unread messages")
 
+    def test_retire_releases_the_names_claims_and_takes_it_off_the_list(self):
+        self.board("status", "working", name="worker")
+        self.board("claim", str(self.work), name="worker")
+        self.board("claim", str(self.work.parent / "second"), name="worker")
+        self.board("status", "here", name="lead")
+        out = self.board("retire", name="worker")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("released #2 ", out.stdout)
+        self.assertIn("released #3 ", out.stdout)
+        self.assertIn("retired worker: off the list of agents until it uses the board again", out.stdout)
+        new = self.events()[-3:]
+        self.assertEqual([(e["type"], e["from"], e.get("claim")) for e in new],
+                         [("release", "worker", 2), ("release", "worker", 3), ("retire", "worker", None)])
+        self.assertFalse([e for e in new if "forced" in e])
+        self.assertEqual((new[2]["name"], "reason" in new[2]), ("worker", False))
+        who = self.board("who").stdout
+        self.assertNotIn("worker (", who)
+        self.assertIn("lead (", who)
+        self.assertIn("1 retired name not shown: agentboard who --all", who)
+        everyone = self.board("who", "--all").stdout
+        self.assertRegex(everyone, r"worker \(.*, RETIRED ")
+        self.assertIn("lead (", everyone)
+        self.assertNotIn("not shown", everyone)
+        self.assertEqual(self.board("claims").stdout.strip(), "no active claims")
+        widget = self.board("widget")
+        self.assertEqual(widget.returncode, 0, widget.stderr)
+        self.assertIn("lead", widget.stdout)
+        self.assertNotIn("worker", widget.stdout)
+        with mock.patch.dict(os.environ, {"AGENTBOARD_DIR": str(self.dir)}):
+            self.assertEqual([a["name"] for a in agentboard.state()["agents"]], ["lead"])
+            self.assertEqual(list(agentboard.retired_names(agentboard.load()[0])), ["worker"])
+        said = self.board("post", "Worker", "are you there", name="lead").stdout
+        self.assertIn("note: worker is retired", said)
+        plain = self.board("post", "lead", "hello", name="agent_a").stdout
+        self.assertIn("to lead", plain)
+        self.assertNotIn("note:", plain)
+        self.board("status", "back again", name="worker")
+        who = self.board("who").stdout
+        self.assertIn("worker (", who)
+        self.assertNotIn("retired", who)
+        everyone = self.board("who", "--all").stdout
+        self.assertIn("worker (", everyone)
+        self.assertNotIn("RETIRED", everyone)
+
+    def test_retiring_another_name_needs_a_reason_and_is_recorded(self):
+        other = self.work.parent / "other"
+        other.mkdir()
+        self.board("claim", str(self.work), name="worker")
+        self.board("claim", str(other), name="bystander")
+        self.board("status", "lead here", name="lead")
+        count = len(self.events())
+        for argv in (("retire", "worker"), ("retire", "worker", "--reason", "  "), ("retire", "bad/name", "--reason", "x"),
+                     ("retire", "ghost", "--reason", "x")):
+            with self.subTest(argv=argv):
+                refused = self.board(*argv, name="lead")
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("needs --reason", self.board("retire", "worker", name="lead").stderr)
+        self.assertIn("no agent named ghost", self.board("retire", "ghost", "--reason", "x", name="lead").stderr)
+        self.assertEqual(len(self.events()), count)
+        # Retiring a name is no second way to release another agent's claims. While the name holds one, nobody else
+        # retires it.
+        held = self.board("retire", "Worker", "--reason", "run closed", name="lead")
+        self.assertEqual(held.returncode, 1, held.stdout)
+        self.assertIn("worker holds 1 active claim:", held.stderr)
+        self.assertIn("release ID --force --reason", held.stderr)
+        self.assertEqual(len(self.events()), count)
+        self.assertIn("worker", self.board("claims").stdout)
+        # The claim goes by the one command made for it; then the name can be retired, with the reason recorded.
+        freed = self.board("release", "1", "--force", "--reason", "session ended", name="lead")
+        self.assertEqual(freed.returncode, 0, freed.stderr)
+        out = self.board("retire", "Worker", "--reason", "run closed", name="lead")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        new = self.events()[count:]
+        self.assertEqual([e["type"] for e in new], ["release", "retire"])
+        self.assertEqual((new[0]["forced"], new[0]["holder"], new[0]["reason"], new[0]["claim"]), (True, "worker", "session ended", 1))
+        self.assertEqual((new[1]["from"], new[1]["name"], new[1]["reason"]), ("lead", "worker", "run closed"))
+        self.assertNotIn("forced", new[1])
+        claims = self.board("claims").stdout
+        self.assertIn("bystander", claims)
+        self.assertNotIn("worker", claims)
+        who = self.board("who").stdout
+        self.assertIn("lead (", who)
+        self.assertIn("bystander (", who)
+        self.assertNotIn("worker (", who)
+        again = self.board("retire", "worker", "--reason", "twice", name="lead")
+        self.assertEqual((again.returncode, again.stdout.strip()), (0, "worker is retired already"))
+        self.assertEqual(len(self.events()), count + 2)
+
+    def test_a_name_without_claims_is_retired_by_another(self):
+        self.board("status", "idle", name="worker")
+        self.board("status", "lead here", name="lead")
+        count = len(self.events())
+        out = self.board("retire", "worker", "--reason", "run closed", name="lead")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual([e["type"] for e in self.events()[count:]], ["retire"])
+
+    def test_a_name_in_the_code_and_in_the_leads_file_is_not_counted_twice(self):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "leads.txt").write_text("second-lead\nlead\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENTBOARD_DIR": str(self.dir)}):
+            self.assertEqual(agentboard.leads(), ("lead", "second-lead"))
+
+    def test_two_retired_names_are_counted_and_a_board_of_only_retired_names_is_not_called_empty(self):
+        self.assertEqual(self.board("who").stdout.strip(), "no agents on the board yet")
+        self.board("status", "a", name="one")
+        self.board("status", "b", name="two")
+        self.board("retire", name="one")
+        self.board("retire", name="two")
+        self.assertEqual(self.board("who").stdout.strip(), "2 retired names not shown: agentboard who --all")
+        everyone = self.board("who", "--all").stdout
+        self.assertEqual(everyone.count(", RETIRED "), 2, everyone)
+
+    def test_the_leads_file_adds_names_and_takes_none_away(self):
+        self.board("status", "x", name="agent_b")
+        with mock.patch.dict(os.environ, {"AGENTBOARD_DIR": str(self.dir)}):
+            self.assertEqual(agentboard.leads(), ("lead",))
+        self.assertIn("only lead clears a model flag", self.board("clear", "5", "--reason", "r", name="agent_b").stderr)
+        (self.dir / "leads.txt").write_text("# who leads here\nSecond Lead\nbad/name\n\nsecond-lead\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENTBOARD_DIR": str(self.dir)}):
+            self.assertEqual(agentboard.leads(), ("lead", "second-lead"))
+        for name in ("second-lead", "lead"):
+            with self.subTest(name=name):
+                self.assertIn("there is no model flag 5", self.board("clear", "5", "--reason", "r", name=name).stderr)
+        self.assertIn("only lead or second-lead clears a model flag",
+                      self.board("clear", "5", "--reason", "r", name="agent_b").stderr)
+        (self.dir / "leads.txt").write_bytes(b"\xff\xfe not text")
+        with mock.patch.dict(os.environ, {"AGENTBOARD_DIR": str(self.dir)}):
+            self.assertEqual(agentboard.leads(), ("lead",))
+
+    def test_a_name_typed_with_capitals_or_spaces_is_one_agent(self):
+        self.assertEqual(self.board("post", "Bob Smith", "hello", name="Alice  Jones").stdout.strip(),
+                         "posted #1 to bob-smith")
+        event = self.events()[-1]
+        self.assertEqual((event["from"], event["to"]), ("alice-jones", "bob-smith"))
+        self.assertIn("alice-jones > bob-smith: hello", self.board("inbox", name="bob smith").stdout)
+        # Each spelling gets a message of its own to find: "no unread messages" is also what a stranger's inbox says.
+        self.board("post", "bob-smith", "second", name="alice-jones")
+        self.assertIn("alice-jones > bob-smith: second", self.board("inbox", name="BOB-SMITH").stdout)
+        self.board("post", "bob-smith", "third", name="alice-jones")
+        self.assertIn("alice-jones > bob-smith: third", self.board("inbox", env={"AGENTBOARD_NAME": " Bob Smith "}).stdout)
+        self.assertEqual(self.board("inbox", name="bob-smith").stdout.strip(), "no unread messages")
+        self.assertEqual(sorted(row.split(" (")[0] for row in self.board("who").stdout.splitlines()), ["alice-jones", "bob-smith"])
+
     def test_broadcast_is_read_separately_and_peek_keeps_it_unread(self):
         self.board("post", "all", "standup", name="agent_a")
         self.assertIn("standup", self.board("inbox", "--peek", name="agent_b").stdout)
@@ -80,7 +223,9 @@ class AgentBoardTest(unittest.TestCase):
         cases = [(("post", "agent_b", "y" * 601), "agent_a", "more than 600"),
                  (("post", "agent_b", "hi"), None, "board name"),
                  (("post", "agent_b", "hi"), "Bad Name!", "board name"),
-                 (("post", "Invalid Name", "hi"), "agent_a", "not a board name"),
+                 (("post", "Bob/Smith", "hi"), "agent_a", "not a board name"),
+                 (("post", "agent_b", "hi"), ".agent_b", "board name"),
+                 (("post", "agent_b", "hi"), "a" * 41, "board name"),
                  (("post", "agent_b", "hi", "--re", "9"), "agent_a", "no message #9"),
                  (("status", " "), "agent_a", "empty")]
         for args, name, reason in cases:
@@ -204,12 +349,14 @@ class AgentBoardTest(unittest.TestCase):
 
     def test_who_shows_status_harness_and_quiet_agents(self):
         self.board("status", "building", "the", "board", name="agent_a",
-                   env={"AGENTBOARD_HARNESS": "claude-code", "CLAUDE_CODE_SESSION_ID": "s1"})
-        old = {"id": 7, "ts": "2000-01-01T00:00:00+00:00", "type": "status", "from": "agent_b", "harness": "codex", "text": "rendagent_eg"}
+                   env={"AGENTBOARD_HARNESS": "claude-code", "CLAUDE_CODE_SESSION_ID": "s1",
+                        "AGENTBOARD_MODEL": "fixture-model", "AGENTBOARD_EFFORT": "high"})
+        old = {"id": 7, "ts": "2000-01-01T00:00:00+00:00", "type": "status", "from": "agent_b", "harness": "codex", "text": "rendering"}
         with open(self.dir / "board.jsonl", "a") as f:
             f.write(json.dumps(old) + "\n")
         lines = self.board("who").stdout.splitlines()
-        self.assertTrue(lines[0].startswith("agent_a (claude-code, s1) seen 0 min ago: building the board"), lines)
+        self.assertTrue(lines[0].startswith(
+            "agent_a (claude-code, s1, fixture-model high) seen 0 min ago: building the board"), lines)
         self.assertIn("agent_b (codex, no session)", lines[1])
         self.assertIn("QUIET", lines[1])
         self.assertEqual(self.events()[0]["session"], "s1")
@@ -238,17 +385,19 @@ class AgentBoardTest(unittest.TestCase):
 
     def test_a_role_moves_to_a_new_session_with_its_inbox_and_claims(self):
         self.board("post", "manager", "budget check at 14:00", name="research")
-        old = {"AGENTBOARD_HARNESS": "claude-code", "CLAUDE_CODE_SESSION_ID": "old"}
+        old = {"AGENTBOARD_HARNESS": "claude-code", "CLAUDE_CODE_SESSION_ID": "old",
+               "AGENTBOARD_MODEL": "fixture-old", "AGENTBOARD_EFFORT": "high"}
         self.board("claim", str(self.work / "ops"), name="manager", env=old)
         self.board("inbox", name="manager", env=old)
-        new = {"AGENTBOARD_HARNESS": "codex", "AGENTBOARD_SESSION": "new"}
+        new = {"AGENTBOARD_HARNESS": "codex", "AGENTBOARD_SESSION": "new",
+               "AGENTBOARD_MODEL": "fixture-new", "AGENTBOARD_EFFORT": "max"}
         self.assertEqual(self.board("inbox", name="manager", env=new).stdout.strip(), "no unread messages")
         self.assertIn("research > manager: budget check at 14:00", self.board("inbox", "--all", name="manager", env=new).stdout)
         self.assertEqual(self.board("check", str(self.work / "ops" / "f"), name="manager", env=new).returncode, 0)
-        self.assertIn("manager (claude-code, old)", self.board("who").stdout)
+        self.assertIn("manager (claude-code, old, fixture-old high)", self.board("who").stdout)
         self.board("status", "took over as manager", name="manager", env=new)
         who = self.board("who").stdout
-        self.assertIn("manager (codex, new)", who)
+        self.assertIn("manager (codex, new, fixture-new max)", who)
         self.assertIn("2 sessions in the last hour (old, new): check only one acts as manager", who)
         self.assertEqual(self.board("inbox", "--all", name="content").stdout.strip(), "no messages for content")
 
@@ -318,7 +467,7 @@ class AgentBoardTest(unittest.TestCase):
                          {"model": "m1", "model_from": "declared", "effort": "e1"})
         self.assertEqual(rt("shell"), {})
         self.assertEqual(agentboard.runs({"model": "K3", "effort": "high", "model_from": "config"}), "K3 high by default")
-        self.board("status", "rendagent_eg", name="agent_g", env={"AGENTBOARD_MODEL": "gemma4-12b", "AGENTBOARD_EFFORT": "medium"})
+        self.board("status", "rendering", name="agent_g", env={"AGENTBOARD_MODEL": "gemma4-12b", "AGENTBOARD_EFFORT": "medium"})
         last = self.events()[-1]
         self.assertEqual((last["model"], last["effort"], last["model_from"]), ("gemma4-12b", "medium", "declared"))
         self.assertRegex(self.board("who").stdout, r"agent_g \(shell, pid \d+, gemma4-12b medium\) seen")
@@ -396,7 +545,7 @@ class AgentBoardWakeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[0], "#1 2000-01-15T04:00:00+00:00 agent_a: " + "x" * 120
+        self.assertEqual(lines[0], "#1 2000-01-15T04:00:00+00:00 [note] agent_a: " + "x" * 120
                          + " | agentboard read 1 --as agent_b")
         self.assertIn("second | agentboard read 2 --as agent_b", lines[1])
         self.assertEqual(self.snapshot(), before)

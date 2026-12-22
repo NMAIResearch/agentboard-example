@@ -10,6 +10,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,7 @@ class Cli(unittest.TestCase):
     """The board run as a command, as a seat runs it."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.dir, self.home = root / "board", root / "home"
@@ -183,7 +184,8 @@ class LengthTest(Cli):
         self.assertEqual(self.ok("post", "bob", "y" * 598, "--check").strip(), "598 characters, 2 to spare of 600")
         self.assertEqual(self.ok("post", "bob", "  y  ", "--check").strip(), "1 character, 599 to spare of 600")
         self.refused("post", "bob", "y" * 601, "--check", reason="the text has 601 characters, more than 600 by 1: cut 1")
-        self.refused("post", "Bob Smith", "hi", "--check", reason="not a board name")
+        self.refused("post", "Bob/Smith", "hi", "--check", reason="not a board name")
+        self.assertEqual(self.ok("post", "Bob Smith", "hi", "--check").strip(), "2 characters, 598 to spare of 600")
         self.assertEqual(self.ok("status", "s" * 200, "--check").strip(), "200 characters, 0 to spare of 200")
         self.refused("done", "s" * 205, "--check", reason="the status has 205 characters, more than 200 by 5: cut 5")
         self.assertEqual(self.ok("claim", str(self.home / "w"), "--note", "n" * 10, "--check").strip(),
@@ -392,6 +394,61 @@ class FlagTest(unittest.TestCase):
             self.n = 0
             self.assertEqual(self.flags(self.ev(), sw(source), self.ev(model=FABLE)), [(2, "change", OPUS, FABLE, False)])
 
+    def test_a_switch_that_names_no_model_keeps_the_comparison_unless_deliberate(self):
+        def sw(source):
+            self.n += 1
+            return {"id": self.n, "ts": AT.isoformat(), "type": "switch", "from": "research", "session": "s1",
+                    "was": OPUS, "now": None, "source": source}
+        for source in ("auto", "unknown"):
+            self.n = 0
+            self.assertEqual(self.flags(self.ev(), sw(source), self.ev(model=FABLE)), [(3, "change", OPUS, FABLE, False)])
+            self.n = 0
+            self.assertEqual(self.flags(self.ev(), sw(source), self.ev()), [], source)
+        for source in agentboard.DELIBERATE:
+            self.n = 0
+            self.assertEqual(self.flags(self.ev(), sw(source), self.ev(model=FABLE)), [], source)
+
+    def test_a_refusal_fallback_seen_before_marks_no_later_change(self):
+        fb = {"originalModel": OPUS, "fallbackModel": OPUS5, "trigger": "refusal", "timestamp": "2026-11-13T12:30:00Z"}
+        got = agentboard.model_flags([self.ev(minutes=10), self.ev(model=OPUS5, fallback=fb, minutes=40),
+                                      self.ev(fallback=fb, minutes=50), self.ev(model=OPUS5, fallback=fb, minutes=60)])
+        self.assertEqual([(f["id"], f["from"], f["to"], f["safeguard"], bool(f["fallback"])) for f in got],
+                         [(2, OPUS, OPUS5, True, True), (3, OPUS5, OPUS, False, False), (4, OPUS, OPUS5, False, False)])
+
+    def test_a_cleared_flag_or_a_switch_hides_no_later_flag(self):
+        fb = {"originalModel": OPUS, "fallbackModel": OPUS5, "trigger": "refusal", "timestamp": "2026-11-13T12:30:00Z"}
+        stop = "2026-11-13T12:55:00Z"
+
+        def clear(flag):
+            return self.ev(kind="clear", name="lead", flag=flag, reason="seen", reader=None)
+
+        def sw(now):
+            self.n += 1
+            return {"id": self.n, "ts": AT.isoformat(), "type": "switch", "from": "research", "session": "s1",
+                    "was": OPUS, "now": now, "source": "command"}
+
+        def opened(*events):
+            return [(f["id"], f["kind"], f["from"], f["to"], f["stopped"]) for f in agentboard.open_flags(list(events))]
+        # the fallback's flag cleared, then its model serves with a new safeguard stop
+        self.assertEqual(opened(self.ev(minutes=10), self.ev(fallback=fb, minutes=40), clear(2),
+                                self.ev(model=OPUS5, fallback=fb, stopped=stop, minutes=55)),
+                         [(4, "change", OPUS, OPUS5, stop)])
+        # its model serves only much later, after the flag is cleared
+        self.n = 0
+        self.assertEqual(opened(self.ev(minutes=10), self.ev(fallback=fb, minutes=40), self.ev(fallback=fb, minutes=45),
+                                self.ev(fallback=fb, minutes=50), clear(2), self.ev(model=OPUS5, minutes=60)),
+                         [(6, "change", OPUS, OPUS5, None)])
+        # a deliberate switch to the fallback's model, then a new stop
+        self.n = 0
+        self.assertEqual(opened(self.ev(minutes=10), self.ev(fallback=fb, minutes=40), clear(2), sw(OPUS5),
+                                self.ev(model=OPUS5, fallback=fb, stopped=stop, minutes=55)),
+                         [(5, "stopped", OPUS5, OPUS5, stop)])
+        # a deliberate switch to a third model, a lagging record at the old one, then the fallback's model
+        self.n = 0
+        self.assertEqual(opened(self.ev(minutes=10), self.ev(fallback=fb, minutes=40), clear(2), sw(FABLE),
+                                self.ev(minutes=50), self.ev(model=OPUS5, minutes=60)),
+                         [(6, "change", OPUS, OPUS5, None)])
+
     def test_a_clear_from_a_lead_closes_a_flag(self):
         events = [self.ev(), self.ev(model=OPUS5), self.ev(kind="clear", name="bob", flag=2, reason="r", reader=None)]
         self.assertIsNone(agentboard.model_flags(events)[0]["cleared"])
@@ -425,6 +482,23 @@ class FlagCliTest(Cli):
         self.refused("clear", str(e["id"]), "--reason", "again", name="lead", reason=f"flag {e['id']} was cleared by lead")
         self.assertNotIn("MODEL", self.ok("who"))
         self.assertFalse(self.wakes("research"))
+
+    def test_a_name_in_the_leads_file_sees_every_flag_once_and_clears_it(self):
+        self.seat("s1", answer(OPUS))
+        self.ok("status", "working", name="research", env=self.claude("s1"))
+        stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds")
+        self.seat("s1", fallback(stamp), answer(OPUS5, requested=OPUS))
+        self.ok("status", "still working", name="research", env=self.claude("s1"))
+        flag = str(self.events()[-1]["id"])
+        self.refused("clear", flag, "--reason", "fine", name="second-lead", reason="only lead clears a model flag")
+        (self.dir / "leads.txt").write_text("Second Lead\n", encoding="utf-8")
+        self.assertNotIn("flag", self.ok("inbox", name="bystander"))
+        self.refused("clear", flag, "--reason", "fine", name="bystander", reason="only lead or second-lead clears a model flag")
+        self.assertIn(f"flag {flag}: research's model", self.ok("inbox", name="second-lead"))
+        self.assertNotIn("flag", self.ok("inbox", name="second-lead"))
+        self.assertIn("MODEL", self.ok("who"))
+        self.assertIn(f"cleared flag {flag}", self.ok("clear", flag, "--reason", "known", name="second-lead"))
+        self.assertNotIn("MODEL", self.ok("who"))
 
     def test_a_stop_far_before_the_next_call_still_raises_its_flag(self):
         # a stop far more than the 256 KiB tail before the next board call
@@ -546,6 +620,26 @@ class PageTest(unittest.TestCase):
         added = agentboard.STYLE[agentboard.STYLE.index(".pinned"):]
         self.assertNotRegex(added, r"#[0-9a-fA-F]{3,6}\b")
         self.assertIn(".alert.flag { color: var(--stop); background: var(--stop-bg); }", agentboard.STYLE)
+
+    def test_a_time_that_does_not_parse_shows_as_written(self):
+        self.assertIn("  if (isNaN(d)) return String(ts).slice(0, 19);\n", agentboard.SCRIPT)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        js = ""
+        for first, last in (("const fmt = ts => {", "\n};\n"), ("function flagText(f) {", "\n}\n")):
+            start = agentboard.SCRIPT.index(first)
+            js += agentboard.SCRIPT[start:agentboard.SCRIPT.index(last, start) + len(last)]
+        long = "not a time, and longer than nineteen characters"
+        js += ("console.log(JSON.stringify([fmt('not a time'), fmt('%s'), fmt('2026-11-13T12:05:00Z'),"
+               " flagText({kind: 'stopped', stopped: '%s', id: 4})]));" % (long, long))
+        env = {k: v for k, v in os.environ.items() if k != "NODE_OPTIONS"}
+        run = subprocess.run([node, "-"], input=js, env=env, capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        shown = json.loads(run.stdout)
+        self.assertEqual(shown[:2], ["not a time", long[:19]])
+        self.assertRegex(shown[2], r"\d\d:\d\d$")
+        self.assertEqual(shown[3], f"Stopped by a safeguard at {long[:19]}, model unchanged · flag 4")
 
     def test_the_seat_card_flag_and_the_summary_tile(self):
         self.assertIn("if (a.flag) b.append(el('div', 'alert flag', flagText(a.flag)));", agentboard.SCRIPT)
