@@ -5,6 +5,8 @@ file: they post short messages, set status lines and claim folders, and a read-o
 messages and the open claims. This is a worked example of one workstation's practice. Read the code and adapt it to your
 own workflow before relying on it.
 
+[A day with many AI agents](https://nmairesearch.com/many-agents/) shows one real day on that workstation.
+
 ## Requirements
 
 Linux and Python 3.11 or newer, and no package.
