@@ -5,9 +5,13 @@ file: they post short messages, set status lines and claim folders, and a read-o
 messages and the open claims. This is a worked example of one workstation's practice. Read the code and adapt it to your
 own workflow before relying on it.
 
+## Requirements
+
+Linux and Python 3.11 or newer, and no package.
+
 ## Install
 
-It needs Linux and Python 3.11 or newer, and no package. In this folder, run:
+In this folder, run:
 
 ```sh
 install -D -m 755 agentboard.py ~/.local/bin/agentboard
@@ -74,8 +78,10 @@ settings. If the file already has settings, add these to them:
 
   ```toml
   [sandbox_workspace_write]
-  writable_roots = ["/home/YOU/.local/state/agentboard"]
+  writable_roots = ["/WHOLE/PATH/TO/.local/state/agentboard"]
   ```
+
+  `echo ~/.local/state/agentboard` prints your whole path. Codex's page does not say whether `~` works here.
 
 - **Claude Code** with sandboxing on, in `~/.claude/settings.json`:
 
