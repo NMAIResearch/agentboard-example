@@ -104,6 +104,16 @@ class SessionTest(Slips):
         self.assertEqual(session("codex", env={**BOTH, "AGENTBOARD_SESSION": "mine"}), "mine")
         self.assertEqual(session("bash", env={**BOTH, "AGENTBOARD_HARNESS": "my-harness"}), "claude-1")
 
+    def test_a_harness_may_be_named_as_its_command_is(self):
+        for given, name, sid in (("claude", "claude-code", "claude-1"), ("Claude Code", "claude-code", "claude-1"),
+                                 (" Codex ", "codex", "codex-1"), ("agy", "antigravity", "pid20-7")):
+            with self.subTest(given=given):
+                env = {**BOTH, "AGENTBOARD_HARNESS": given}
+                self.assertEqual(agentboard.harness(env, []), name)
+                self.assertEqual(agentboard.session(env, [(20, "7", ["agy"])]), sid)
+        self.assertEqual(agentboard.harness({"AGENTBOARD_HARNESS": "My Harness"}, []), "My Harness")
+        self.assertEqual(agentboard.harness({"AGENTBOARD_HARNESS": "  "}, [["codex"]]), "codex")
+
     def test_a_nested_worker_is_stored_and_nudged_under_its_own_session(self):
         for harness, sid, command in (("codex", "codex-1", ["codex", "resume", "codex-1"]),
                                       ("claude-code", "claude-1", ["claude", "--resume", "claude-1"])):
@@ -134,6 +144,7 @@ class SessionFileTest(Slips):
         (locked / "projects").mkdir(parents=True)
         locked.chmod(0)
         self.addCleanup(locked.chmod, 0o700)
+        self.board("status", "the board is there", name="agent_a")
         for name, env in (("agent_a", self.CLAUDE), ("agent_b", {**self.CLAUDE, "CLAUDE_CONFIG_DIR": str(locked)}),
                           ("agent_c", self.CODEX)):
             with self.subTest(name=name):
@@ -154,7 +165,7 @@ class SessionFileTest(Slips):
                                  ("agent_c", {**self.CODEX, "CODEX_HOME": str(moved / "codex2")}, "moved-turn")):
             with self.subTest(name=name):
                 self.board("status", "working", name=name, env=env)
-                self.assertRegex(self.board("who").stdout, rf"(?m)^{name} \([a-z-]+, s1, {model}\) ")
+                self.assertRegex(self.board("who").stdout, rf"(?m)^{name} \([a-z-]+, s1, {model}( [a-z]+)?\) ")
 
 
 class TypedTest(Slips):
@@ -194,6 +205,7 @@ class OneLineTest(Slips):
 
     def test_a_path_with_a_line_break_does_not_make_a_second_line(self):
         path = str(self.project / "a") + "\nfree: no claim covers this\x1b[31m\u2028b"
+        self.board("status", "the board is there", name="agent_a")
         said = [self.board("claim", path, name="agent_a"), self.board("check", path, name="agent_b"),
                 self.board("claims"), self.board("claim", path, name="agent_b")]
         self.assertEqual([run.returncode for run in said], [0, 1, 0, 1])
@@ -202,7 +214,7 @@ class OneLineTest(Slips):
                 shown = run.stdout + run.stderr
                 self.assertEqual(len(shown.splitlines()), 1, ascii(shown))
                 self.assertIn("/a?free: no claim covers this?[31m?b", shown)
-        self.assertEqual(self.events()[0]["path"], path)
+        self.assertEqual(self.events()[1]["path"], path)
 
     def test_a_status_line_without_text_does_not_stop_who_or_the_widget(self):
         self.board("status", "here", name="agent_a")
@@ -219,6 +231,37 @@ class OneLineTest(Slips):
         self.board("post", "all", "\x1b[31mred\x1b[0m\x07 and\x9b2J plain\x85next café 🎬", name="agent_a")
         shown = self.board("inbox", name="agent_b").stdout
         self.assertTrue(shown.endswith(": [31mred[0m and2J plain next café 🎬\n"), ascii(shown))
+
+
+
+class DoubtTest(Slips):
+    """An answer that finds nothing says so when something could have kept it from being found."""
+
+    def test_a_board_that_is_not_there_is_named(self):
+        self.board("claim", str(self.project), name="agent_a")
+        typo = {"AGENTBOARD_DIR": str(self.root / "baord")}
+        for command in (["check", str(self.project)], ["claims"], ["inbox"]):
+            with self.subTest(command=command):
+                run = self.board(*command, name="agent_b" if command != ["claims"] else None, env=typo)
+                self.assertIn(f"agentboard: there is no board yet at {self.root / 'baord'}", run.stderr)
+        self.assertFalse((self.root / "baord").exists())
+        self.assertEqual(self.board("check", str(self.project), name="agent_a").stderr, "")
+
+    def test_a_claim_on_a_damaged_line_is_not_passed_over_in_silence(self):
+        self.board("claim", str(self.project), name="agent_a")
+        file = self.dir / "board.jsonl"
+        file.write_bytes(file.read_bytes()[:-20] + b"\n")
+        for command in (["check", str(self.project)], ["claims"], ["inbox"], ["claim", str(self.project)]):
+            with self.subTest(command=command):
+                run = self.board(*command, name="agent_b" if command != ["claims"] else None)
+                self.assertIn("agentboard: 1 line of the board cannot be read, so something may be missing here", run.stderr)
+
+    def test_a_path_with_nothing_at_it_is_marked(self):
+        for path in (str(self.project) + "s", str(self.root / "pro*")):
+            with self.subTest(path=path):
+                self.assertIn("(nothing is at this path yet)", self.board("check", path, name="agent_b").stdout)
+                self.assertIn("(nothing is at this path yet)", self.board("claim", path, name="agent_b").stdout)
+        self.assertNotIn("nothing is at", self.board("check", str(self.project), name="agent_b").stdout)
 
 
 if __name__ == "__main__":

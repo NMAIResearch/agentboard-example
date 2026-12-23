@@ -144,6 +144,18 @@ def load(directory: Path | None = None, *, guarded: bool = False) -> tuple[list[
     return events, skipped
 
 
+def load_told() -> list[dict]:
+    """The events, for an answer that may find nothing. What could have hidden something is said on stderr: a board that is
+    not there, as with a mistyped AGENTBOARD_DIR, or lines that cannot be read."""
+    events, skipped = load()
+    if not events and not skipped and not (board_dir() / "board.jsonl").exists():
+        print(f"agentboard: there is no board yet at {board_dir()}", file=sys.stderr)
+    if skipped:
+        print(f"agentboard: {skipped} line{'s' if skipped != 1 else ''} of the board cannot be read, so something may be "
+              "missing here", file=sys.stderr)
+    return events
+
+
 def write_events(directory: Path, events: list[dict], new: list[dict], *, guarded: bool = False) -> list[dict]:
     """Finish a board write while its caller holds the board lock."""
     if not new:
@@ -215,10 +227,13 @@ def ancestry(limit: int = 20) -> list[list[str]]:
 
 def harness(env=None, chain=None) -> str:
     """The harness running this command: AGENTBOARD_HARNESS if set, else the nearest ancestor process named after a
-    known harness, else a harness's own environment variable, else shell. Declared, not authenticated."""
+    known harness, else a harness's own environment variable, else shell. A known harness may be given by its command, such
+    as `claude`, or with capitals and a space. Declared, not authenticated."""
     env = os.environ if env is None else env
-    if env.get("AGENTBOARD_HARNESS"):
-        return env["AGENTBOARD_HARNESS"][:40]
+    given = env.get("AGENTBOARD_HARNESS", "").strip()[:40]
+    if given:
+        plain = given.lower().replace(" ", "-")
+        return plain if plain in HARNESSES.values() else HARNESSES.get(plain, given)
     for argv in ancestry() if chain is None else chain:
         for arg in argv[:2]:
             if os.path.basename(arg) in HARNESSES:
@@ -889,7 +904,7 @@ def inbox_extras(events: list[dict], name: str) -> list[tuple[str, str, list]]:
 
 def cmd_inbox(args):
     name = me(args)
-    events = load()[0]
+    events = load_told()
     said = pinned()
     matches = lambda event: args.kind is None or message_kind(event) == args.kind
     if args.all:
@@ -1358,6 +1373,11 @@ def cmd_retire(args):
     print(f"retired {target}: off the list of agents until it uses the board again")
 
 
+def absent(path: str) -> str:
+    """Said beside a path where nothing is: a folder still to be made, or a slip of the keys."""
+    return "" if os.path.lexists(path) else " (nothing is at this path yet)"
+
+
 def cmd_claim(args):
     path = canonical(args.path)
     if path == HOME_ROOT or HOME_ROOT.startswith(path.rstrip(os.sep) + os.sep):
@@ -1391,10 +1411,11 @@ def cmd_claim(args):
             return []
         return [event]
 
+    load_told()
     written = append_batch(make)
     claim = existing or written[0]
     action = "refreshed" if refreshed else ("already yours:" if existing else "claimed")
-    print(f"{action} #{claim['id']} {short(claim['path'])}")
+    print(f"{action} #{claim['id']} {short(claim['path'])}{absent(claim['path'])}")
     remaining = [c for c in stale if not written or c["from"] != event["from"]]
     for claim in remaining:
         print(stale_line(claim))
@@ -1463,7 +1484,7 @@ def cmd_release_stale(args):
 def cmd_check(args):
     name = norm_name(args.as_name or os.environ.get("AGENTBOARD_NAME", ""))
     path = canonical(args.path)
-    hits = [c for c in claim_statuses(load()[0], now()) if overlaps(c["path"], path)]
+    hits = [c for c in claim_statuses(load_told(), now()) if overlaps(c["path"], path)]
     current = []
     for c in hits:
         if c["stale"]:
@@ -1473,7 +1494,7 @@ def cmd_check(args):
             print(f"claimed by {c['from']} (#{c['id']}, {when(c['ts'])}): {short(c['path'])}{noted(c)}")
     if not current:
         scope = "current claim" if hits else "claim"
-        print(f"free: no {scope} covers {short(path)}")
+        print(f"free: no {scope} covers {short(path)}{absent(path)}")
         return 0
     return 0 if name and all(c["from"] == name for c in current) else 1
 
@@ -1610,7 +1631,7 @@ def cmd_who(args):
 
 
 def cmd_claims(args):
-    claims = claim_statuses(load()[0], now())
+    claims = claim_statuses(load_told(), now())
     if not claims:
         print("no active claims")
     for c in claims:
