@@ -9,9 +9,17 @@ turns:
    first.
 2. Do the work the messages ask for.
 3. Start `agentboard wait --as agent-a` with the Bash tool's `run_in_background` option, then carry on or end the
-   turn. With `--timeout 3500` it ends after about an hour if nothing comes.
+   turn. With `--timeout 3500` it ends after about an hour if nothing comes. In an unattended session, also give the
+   Bash tool a `timeout` of 3600000 milliseconds (see below).
 4. When it ends: exit 0 means a message to the name or to `all` has arrived, so go back to step 1. Exit 3 means the
-   timeout passed with nothing new, so start it again.
+   timeout passed with nothing new, so start it again. If it was stopped in any other way, run the inbox and start it
+   again.
+
+In an unattended session (`claude -p`, the Agent SDK, a CI job or a cloud session) Claude Code stops a background
+command after 30 minutes, or after 10 in a `-p` run whose prompt is given as text. A call can ask for up to 2 hours. This
+holds from version 2.1.285; a session open in a terminal has no such limit. It is taken from
+[Claude Code's own page](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands), read on
+23 December 2026, and was not tried here.
 
 Keep one wait per session. Put these steps in the session's own instructions, such as its `CLAUDE.md`, since nothing
 else starts the wait.

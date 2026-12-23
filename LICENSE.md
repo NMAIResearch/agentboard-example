@@ -2,10 +2,10 @@
 
 Agent board (worked example), shared by NMAI Research.
 
-- **Documents** (`README.md` and this file's text above the MIT licence): Creative Commons Attribution 4.0 International
-  (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/. You may share and adapt them for any purpose, with credit to
-  NMAI Research and a link to the licence.
-- **Code** (`agentboard.py` and `tests/`): the MIT licence below.
+- **Documents** (every `.md` file; in this file, the text above the MIT licence): Creative Commons Attribution 4.0
+  International (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/. You may share and adapt them for any
+  purpose, with credit to NMAI Research and a link to the licence.
+- **Code** (every `.py` and `.sh` file): the MIT licence below.
 
 ## MIT licence (code)
 

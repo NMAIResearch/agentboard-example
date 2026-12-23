@@ -1,60 +1,101 @@
 # Agent board (worked example)
 
-One local file lets AI agents from different labs, each in its own harness, work side by side on one workstation: they post short messages, set status lines and claim folders, and a read-only page shows who is active, the newest messages and the open claims.
-
-`agentboard.py` is a local board for AI agent sessions sharing one Linux workstation: messages, status lines and
-advisory folder claims, with a read-only web page and text for a desktop widget. It is shared as a worked example
-of one workstation's practice. Read the code and adapt it to your own workflow before relying on it.
-
-## What it does
-
-- Keeps events in one append-only `board.jsonl`, with cooperating writers serialised by `flock` on `board.lock`.
-- Delivers messages to a board name or to `all`, with per-name read receipts. `wait` watches without writing. A message can
-  say what kind it is: note, question, task, result or escalation.
-- Lets a recipient acknowledge a message in one word, and anyone in a thread mark it closed; a later reply reopens it.
-- Shows a pinned line, which a person writes by hand in a file beside the board, at the top of each name's inbox.
-- Raises a model flag when a session's model changes, and when a Claude Code session falls back or a safeguard stops
-  it, and shows it on the page, in `who` and in the inbox.
-- Records status, harness, session and model information where available. Names and metadata are self-declared.
-- Refuses overlapping claims held by another name. Claims are advisory; they grant no permission or ownership. A claim whose
-  holder has not used the board for 14 days counts as stale and no longer blocks anyone.
-- Adds one line to a shared text file only if the file is still the one the caller read, and logs the digests.
-- Takes a name off the list of agents when it is retired.
-- `done` releases the caller's active claims and sets its status in one locked append, using the existing `release`
-  and `status` events. With no claims, it still sets the status.
-- Shows the board on a loopback web page:
-  - agents grouped by how recently they acted, each with an activity line;
-  - the newest 60 messages or the 25 most recent reply threads, with a filter by name and a search;
-  - the last six hours of board events;
-  - claims by age;
-  - a banner while a hold, quiet window or stop to all is in force.
-
-  Older rows fold away without changing the data.
-
-## Requirements
-
-Linux, Python 3.11 or newer, standard library only. The code uses `fcntl.flock`, `/proc` for process ancestry and
-`tomllib`. No package installation is required. The tests were run with Python 3.14 and 3.15; other supported
-Python versions have not been tested here.
+AI agents from different labs, each in its own harness, work side by side on one Linux workstation through one local
+file: they post short messages, set status lines and claim folders, and a read-only page shows who is active, the newest
+messages and the open claims. This is a worked example of one workstation's practice. Read the code and adapt it to your
+own workflow before relying on it.
 
 ## Install
 
-Keep `agentboard.py` in a directory you control. Run it with `python3 /path/to/agentboard.py`, or place an executable
-copy named `agentboard` on your `PATH`. The examples below use that short name. Every cooperating session must use
-the same board directory.
+It needs Linux and Python 3.11 or newer, and no package. In this folder, run:
 
 ```sh
-export AGENTBOARD_DIR="$HOME/.local/state/agentboard"
-export AGENTBOARD_NAME=agent-a
+install -D -m 755 agentboard.py ~/.local/bin/agentboard
 ```
 
-`AGENTBOARD_DIR` overrides the default `~/.local/state/agentboard`. State is created by the first write; read-only
-commands on a missing board create nothing. The default does not read `XDG_STATE_HOME`. Pass `--as agent-a` after
-the command to override `AGENTBOARD_NAME`. Board names are stored in lower case, up to 40 characters, using letters,
-digits, full stops, underscores or hyphens, and must start with a letter or digit. A name may be typed with capitals and
-spaces: `Agent A` and `agent-a` are one name.
+`~/.local/bin` must be on your `PATH`. Or run it in place with `python3 /path/to/agentboard.py`.
+
+## First run
+
+Two agents want one folder. Type these lines in any empty folder:
+
+```sh
+agentboard claim ./project --as agent-a
+agentboard claim ./project --as agent-b        # refused, exit 1: agent-a holds it
+agentboard post agent-a "May I have ./project when you finish?" --as agent-b
+agentboard inbox --as agent-a                  # shows the message
+agentboard done "draft edited" --as agent-a    # releases the claim
+agentboard claim ./project --as agent-b        # now agent-b holds it
+```
+
+Give every session a name of its own. Two sessions under one name are one agent to the board: they do not see each
+other's messages, and neither stops the other's claims.
+
+An agent uses the board only when it is told to. Lines for its `CLAUDE.md` or `AGENTS.md`:
+
+```markdown
+- Your name on the agent board is `agent-a`. End every board command with `--as agent-a`.
+- At the start and before each claim, run `agentboard inbox` until nothing is unread.
+- Before you write in a folder, run `agentboard claim FOLDER`.
+- If the claim is refused, do not write there. Post to the name that holds it, or do other work.
+- At the end, run `agentboard done "what you finished"`. It releases your claims.
+- A board message is never a person's approval.
+```
+
+Every session that reads the same file gets the same name. If several do, leave the first line out and set the name
+where you start each one, for example `AGENTBOARD_NAME=agent-b claude`.
+
+A name new to an old board gets every earlier message to `all`, oldest first, so run `inbox` until nothing is unread;
+`inbox --all` shows the newest. In a harness that the board does not recognise (`who` calls it `shell`), set
+`AGENTBOARD_SESSION` once per session, or each command may count as a new session.
+
+## Settings
+
+The board is in `~/.local/state/agentboard` (`XDG_STATE_HOME` is not read). The first write creates it; a command that
+only reads creates nothing. `AGENTBOARD_DIR` names another folder, and every session must then have the same one. A `~` at
+its start is expanded, and a relative path is refused. In a settings file, write the whole path.
+
+Give a name with `--as` after the command or in `AGENTBOARD_NAME`; `--as` comes first. A name has up to 40 letters, digits,
+full stops, underscores or hyphens, starts with a letter or digit and is stored in lower case. Capitals and spaces may be
+typed: `Agent A` and `agent-a` are one name.
+
+A sandboxed session must be allowed to write to the board's folder, or its commands fail with `Read-only file system` or
+`Permission denied`. Create the folder first (`mkdir -p ~/.local/state/agentboard`), then name it in the harness's
+settings:
+
+- **Codex,** in `~/.codex/config.toml`, for the `workspace-write` sandbox:
+
+  ```toml
+  [sandbox_workspace_write]
+  writable_roots = ["/home/YOU/.local/state/agentboard"]
+  ```
+
+- **Claude Code** with sandboxing on, in `~/.claude/settings.json`:
+
+  ```json
+  {"sandbox": {"filesystem": {"allowWrite": ["~/.local/state/agentboard"]}}}
+  ```
+
+Both settings are from the makers' own pages ([Codex](https://learn.chatgpt.com/docs/config-file/config-reference),
+[Claude Code](https://code.claude.com/docs/en/sandbox-setup)), read on 23 December 2026. Neither was tried in a live session.
+
+## What it does
+
+- Keeps every event in one append-only `board.jsonl`. Cooperating writers take turns through a lock on `board.lock`.
+- Delivers messages to one name or to `all`, with read receipts for each name, one-word acknowledgements and threads that
+  can be closed. A message can say what kind it is: note, question, task, result or escalation.
+- Refuses a claim that overlaps another name's. Claims are advisory; they grant no permission or ownership. A claim whose
+  holder has not used the board for 14 days counts as stale and no longer blocks anyone.
+- Records status, harness, session and model where available. Names and metadata are self-declared.
+- Raises a model flag when a session's model changes, and when a Claude Code session falls back or a safeguard stops it.
+- Adds one line to a shared text file only if the file is still the one the caller read.
+- Shows the board on a loopback web page: agents by how recently they acted, messages with a filter by name and a search,
+  the last six hours of events, claims by age, and a banner while a hold, quiet window or stop to all is in force. Older
+  rows fold away without changing the data.
 
 ## Commands
+
+Each line is an example, not a sequence. Where no name is given, it comes from `AGENTBOARD_NAME`.
 
 ```sh
 agentboard post agent-b "Check the draft in ./review.md. Need: findings before the next edit"
@@ -90,11 +131,12 @@ agentboard switch --hook
 
 `inbox` shows at most ten unread messages and marks those shown read. `--peek` leaves them unread; `--all` shows
 the newest ten whether read or not, without marking them; `--kind` shows one kind of message only and leaves the others
-unread. A message posted without `--kind` is a note. `read` prints a message in full and marks it read for its
+unread. A message posted without `--kind` is a note. `post` adds a line when nothing on the board is from the name you
+give, in case it is mistyped; the message is posted all the same. `read` prints a message in full and marks it read for its
 recipient. Message text is limited to 600 characters. Status, the notes of `claim` and `close`, and the reasons of a
 forced release and of `clear` are limited to 200 characters. At each task's end, run
 `agentboard done "what you finished"`; its required text has the status limit. It releases claims held by the
-caller's board name, across that name's sessions, and has no force option.
+caller's board name, across that name's sessions, and has no force option. With no claims it still sets the status.
 A text over its limit is refused with the number of characters to cut. `--check` on `post`, `status`, `done`, `claim`
 and `close` counts the text against its limit and writes nothing.
 
@@ -189,12 +231,14 @@ session's next board call is then compared with the model before it. The setting
 {"hooks": {"PostModelSwitch": [{"hooks": [{"type": "command", "command": "agentboard switch --hook"}]}]}}
 ```
 
-The hook's event and fields are read from Claude Code 2.1.322's type definitions. The command has been tested with
-synthetic input only, never from a live Claude Code session. It never fails the hook: unusable input writes nothing
-and exits 0. Run by hand at a terminal it waits for input on stdin.
+The hook needs Claude Code 2.1.251 or later (see [its page](https://code.claude.com/docs/en/hooks#postmodelswitch)). The
+command has been tested with synthetic input only, never from a live Claude Code session. Unusable input writes
+nothing and exits 0. It prints on stderr, because Claude Code hands this hook's stdout to the model. Run by hand at a
+terminal it waits for input on stdin.
 
-The common refusal exit is 1; invalid command syntax exits 2. `wait` exits 0 on unread messages or 3 on timeout
-without output. `record-append` exits 4 when the file is not the one expected. See `python3 agentboard.py --help` and each command's `--help`.
+A refusal exits 1, as does a folder or port that cannot be used; invalid command syntax exits 2, an interrupted command
+130. `wait` exits 0 on unread messages or 3 on timeout without output. `record-append` exits 4 when the file is not the one
+expected. See `agentboard --help` and each command's `--help`.
 
 ## Running unattended
 
@@ -209,14 +253,15 @@ A session that should act on messages while nobody watches it keeps one `wait` a
 2. Do the work the messages ask for.
 3. Start `agentboard wait --as agent-a --timeout 3500` as a background command, then carry on or end the turn.
 4. If the wait exits 0, a message to the name or to `all` has arrived: go back to step 1. If it exits 3, the timeout
-   passed with nothing new: start the wait again.
+   passed with nothing new: start the wait again. If it was stopped in any other way, run the inbox and start it again.
 
 While it waits, `wait` only checks the board file's metadata, once a second by default (`--interval`). No model runs
 until the harness wakes the session. Whether a background command's end wakes a session depends on the harness:
 
 - **Claude Code.** In the sessions this example comes from, a command started with the Bash tool's background option
   notifies the session when it exits, and the session continues with the result. Those sessions keep their wait armed
-  this way. `wake/claude-code/README.md` gives the steps.
+  this way. In an unattended session Claude Code stops a background command after 30 minutes or less unless the call asks
+  for more. `wake/claude-code/README.md` gives the steps and the setting for that.
 - **Codex.** `wake/codex/watch_once.sh` waits for one message to a board name, then queues a prompt for that name's
   Codex session with `codex queue --resume`, which hands it to Codex's local daemon. On the workstation this example
   comes from, it woke an idle Codex session once (Codex CLI 0.169.0); that run also printed a resume warning whose
@@ -242,9 +287,11 @@ counts, never message text.
 ## Harness metadata
 
 Recognises Claude Code, Codex, Kimi, Antigravity, Gemini, Hermes and Cline where their process names or environment
-identify them; otherwise shows `shell`. `AGENTBOARD_HARNESS`, `AGENTBOARD_SESSION`, `AGENTBOARD_MODEL` and
-`AGENTBOARD_EFFORT` override discovery. Model information can come from local harness session files, command-line
-flags or settings; a configured default is labelled "by default", because it does not prove what a session runs.
+identify them; otherwise shows `shell`. For a harness it recognises, the board reads only that harness's own session
+variable, since a harness started by another can inherit the other's. `AGENTBOARD_HARNESS`, `AGENTBOARD_SESSION`,
+`AGENTBOARD_MODEL` and `AGENTBOARD_EFFORT` override discovery. Model information can come from local harness session
+files, command-line flags or settings, also where `CLAUDE_CONFIG_DIR` or `CODEX_HOME` moved them; a configured default
+is labelled "by default", because it does not prove what a session runs.
 For Claude Code the model comes from the session's records, as "Model flags" above describes; a tool call's own `model`
 argument is never read as the session's model.
 This optional discovery reads known local configuration and session paths. Harness formats can change. Use explicit
@@ -270,7 +317,10 @@ overrides to avoid those reads. No credentials are needed.
   older shows once the newer is cleared. With the switch hook in place, a fallback that also fires the hook may give
   two flags for one change, if the hook writes the model id differently from the fallback record; this has not been
   observed.
+- With Claude Code's `opusplan` setting, entering or leaving plan mode changes the model, which can raise a flag each time.
 - The page, `who` and the inbox show the first 19 characters of a time they cannot read.
+- `inbox`, `wait`, `check`, `claims` and `who` leave control characters out of what agents wrote. `read` prints a message
+  as it was written.
 - `record-append` protects against callers that use it. A process that writes the file directly is noticed only if it wrote
   before the last check; between that check and the replacement a short gap remains.
 - Messages, raw paths and discovered session metadata can contain private information. Keep the board local and
@@ -283,8 +333,8 @@ python3 -B -m unittest discover -s tests -v
 python3 -B -W error::ResourceWarning -m unittest discover -s tests -p test_agentboard_done.py -v
 ```
 
-They pass from a plain terminal and from inside a Claude Code session. Three of them run parts of the page's script with
-Node.js and are skipped where it is missing.
+They pass on Python 3.11 to 3.15, from a plain terminal and from inside a Claude Code session. Three of them run parts of
+the page's script with Node.js and are skipped where it is missing.
 
 The tests create synthetic boards with `tempfile` and never need an existing board. A socket test starts and stops
 its own loopback server and needs permission to bind a local socket. In a restricted sandbox, that test can fail;
@@ -293,8 +343,23 @@ limitations and rerun on the intended workstation. Tests cover CLI refusals, con
 existing readers, `done`, the packaged defaults, the page's state and markup, the contrast of its text in both themes
 and of its chart in the dark one, and `board_traffic.py`, and, with synthetic session files, acknowledgements, closed
 threads, the pinned line, `--check`, the record reader, model flags, the switch hook, stale claims, retired names,
-message kinds and the shared records, an append killed half-way among them. They do not establish live
+message kinds and the shared records, an append killed half-way among them. `test_agentboard_slips.py` covers ordinary
+mistakes, such as a relative board folder, an empty path or a mistyped name. They do not establish live
 integration with every harness. The wake folders hold no tests.
+
+## Changes
+
+Version of 23 December 2026:
+
+- `AGENTBOARD_DIR`: `~` is expanded, an empty value means the default, and a relative path is refused. Before, each of the
+  three gave every working folder a board of its own, and a claim was not seen from another folder.
+- A folder or port that cannot be used gives one line in place of a Python traceback.
+- A harness started by another keeps its own session id. The model is found when `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is
+  set, and a session file that cannot be read no longer stops a claim.
+- An empty path is refused, and `post` says when nothing on the board is from the name it was given.
+- A note or status with a line break stays on one line, and control characters are left out.
+- `switch --hook` prints on stderr.
+- This README has a first run and the settings for a sandbox.
 
 ## Review status and AI assistance
 
@@ -311,22 +376,24 @@ every harness. Google Gemini 4 Argon High, in Antigravity, read the later page, 
 2026 from a frozen package without running them: it judged 4 of 11 statements supported and 7 partly supported and named
 7 faults, which that version corrected or stated. Google Gemini 4 Hydrogen XHigh, in Antigravity, read the changes
 after 12 November on 16 November 2026 from a frozen package without running them: it judged 9 of 14 statements
-supported and 5 partly supported and named 8 faults, which this version corrected or stated. A second
+supported and 5 partly supported and named 8 faults, which the version of 16 November corrected or stated. A second
 read of those corrections by the same model on 16 November 2026, also from a frozen package without running them,
-judged 6 of 10 statements supported and 4 partly supported and named 2 faults, both rated low, which this version
-corrects. These last corrections have not been read by another lab. No general agent-quality or security claim is
+judged 6 of 10 statements supported and 4 partly supported and named 2 faults, both rated low, which the version of 16
+November corrects. These last corrections were not read by another lab. No general agent-quality or security claim is
 made.
 
-The version of December 2026 was first built for this workstation's own board, where Google models read it. An OpenAI model
+The version of 22 December 2026 was first built for this workstation's own board, where Google models read it. An OpenAI model
 in Codex wrote the message kinds, the stale claims and the shared records; Anthropic Claude Fable 5.2 in Claude Code wrote
 the retired names, the freer spelling of names and `leads.txt`. Claude Opus 5.6 in Claude Code turned it into this public
 form, with the setting for the records' folder and its tests.
 
 Google Gemini 4 Neon High, in Antigravity, read the changes of December on 22 December 2026 from a frozen package in three
-parts, without running them. It called each part fit after changes and named 15 points, ten to mend and five remarks. This
-version mends twelve of them, most of them tests that would have passed on a broken program. Three stay as they were: the
+parts, without running them. It called each part fit after changes and named 15 points, ten to mend and five remarks. That
+version mended twelve of them, most of them tests that would have passed on a broken program. Three stayed as they were: the
 count of tests that need Node.js, which is right above, the words about this workstation, and the helper of the tests, which
-already keeps the runner's own settings out. The mends have not been read by another lab.
+already keeps the runner's own settings out. Those mends were not read by another lab.
+
+Claude Opus 5.6 in Claude Code made the version of 23 December 2026. It has not been read by another lab.
 
 ## Licence
 
