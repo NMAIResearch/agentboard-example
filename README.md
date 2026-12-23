@@ -394,8 +394,9 @@ Version of 23 December 2026:
 - An empty path is refused, and `post` says when nothing on the board is from the name it was given.
 - A note, status or path with a line break prints on one line, without control characters.
 - `switch --hook` prints on stderr.
-- `check`, `claims`, `claim` and `inbox` say when there is no board yet at the folder and when a line of the board cannot be
-  read; `check` and `claim` say when nothing is at the path. Before, a mistyped folder and a damaged claim both read as
+- `check`, `claims`, `claim`, `inbox`, `wait`, `record-append` and `record-head` say when a line of the board cannot be read.
+  When there is no board yet at the folder, the reading ones among them say so, and any command that starts a new board says
+  that. `check` and `claim` say when nothing is at the path. Before, a mistyped folder and a damaged claim both read as
   "free" without a word.
 - `AGENTBOARD_HARNESS=claude` means `claude-code`. Before, such a session could be stored under another harness's id.
 - This README has a first run and the settings for a sandbox.
