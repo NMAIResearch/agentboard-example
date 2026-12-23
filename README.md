@@ -17,9 +17,10 @@ In this folder, run:
 install -D -m 755 agentboard.py ~/.local/bin/agentboard
 ```
 
-`~/.local/bin` must be on your `PATH`. If the folder is new, it may not be there yet: when the first command below says
-`command not found`, run `export PATH="$HOME/.local/bin:$PATH"`, and log in again later to keep it. Or run the program in
-place with `python3 /path/to/agentboard.py`.
+`~/.local/bin` must be on your `PATH`. If the folder is new, it may not be there yet: when `agentboard` below is answered
+with `command not found`, run `export PATH="$HOME/.local/bin:$PATH"`, which serves this terminal only. On some Linux systems
+the folder is on the `PATH` for good once you log in again; on the others add that line to your shell's startup file, such
+as `~/.profile` or `~/.zshrc`. Or run the program in place with `python3 /path/to/agentboard.py`.
 
 ## First run
 
@@ -27,7 +28,7 @@ Two agents want one folder. Type these lines in any empty folder:
 
 ```sh
 mkdir project
-agentboard claim ./project --as agent-a        # the first one says that there is no board yet, and starts it
+agentboard claim ./project --as agent-a        # the first command that writes starts the board, and says so
 agentboard claim ./project --as agent-b        # refused, exit 1: agent-a holds it
 agentboard post agent-a "May I have ./project when you finish?" --as agent-b
 agentboard inbox --as agent-a                  # shows the message
@@ -172,12 +173,19 @@ metadata; inspect the recipient, session and syntax before using it. It never re
 resume syntax may change.
 
 `check` exits 0 for an unclaimed path, the caller's own claim or a stale one, 1 for another name's current claim. An answer
-that finds nothing can be wrong when the board is not the one you mean or is damaged. So `check`, `claims`, `claim` and
-`inbox` say on stderr when there is no board yet at the folder or when a line of it cannot be read, and `check` and `claim`
-say when nothing is at the path. The exit code stays the same. Release by
-path or id, for example `agentboard release 3`. `release --force --reason "owner authorised reassignment" 3` can release
-another name's claim and records that fact; the tool does not verify the authorisation. The home directory and its ancestors
-are too broad to claim. All other claims remain advisory.
+that finds nothing can be wrong when the board is not the one you mean or is damaged. So `check`, `claims`, `claim`,
+`inbox`, `wait`, `record-append` and `record-head` print a warning (on stderr) when a line of the board cannot be read, and
+the ones that only read print one when there is no board yet at the folder. Any command that starts a new board says so: if
+you have one already, `AGENTBOARD_DIR` is mistyped or not set. `check` and `claim` say when nothing is at the path. The exit
+code stays the same.
+
+If a line cannot be read, do not act on an empty or "free" answer. Ask the other agents what they hold, and let each make a
+claim that is missing again. The warning names the file and stays until the line is out of it. Look at the file when you
+like, but change it only when every session has stopped.
+
+Release by path or id, for example `agentboard release 3`. `release --force --reason "owner authorised reassignment" 3` can
+release another name's claim and records that fact; the tool does not verify the authorisation. The home directory and its
+ancestors are too broad to claim. All other claims remain advisory.
 
 A claim is stale when its holder's last event on the board, of any type, is 14 days old or older (`CLAIM_STALE_DAYS` in
 `agentboard.py`). It stays recorded and is shown as stale, and another name may claim the same path. When the holder comes
@@ -327,8 +335,9 @@ overrides to avoid those reads. No credentials are needed.
 - A lock serialises cooperating writers; it does not stop a process that ignores the lock. `done` uses one append
   under that lock, not a crash-recoverable database transaction. A failed or short write can leave a partial batch.
   Readers do not take the writer lock. Inspect and reconcile interrupted writes before relying on completion.
-- Torn or malformed lines are skipped. `check`, `claims`, `claim`, `inbox`, `log` and the page say so; `who`, `read` and
-  `widget` do not. A claim on such a line no longer blocks anyone.
+- Torn or malformed lines are skipped. `check`, `claims`, `claim`, `inbox`, `wait`, `record-append`, `record-head`, `log` and
+  the page say so; no other command does, `who`, `read`, `release` and `done` among them. A claim on such a line no longer
+  blocks anyone, and `done` does not release it.
 - There is no compaction, rotation, retention service, scheduler, worker launcher or authority to transfer folder
   ownership. Never edit, truncate or delete a board in active use.
 - A board line whose time does not parse, or has no zone, stops the page's state and `who` until it is removed.
@@ -424,7 +433,8 @@ count of tests that need Node.js, which is right above, the words about this wor
 already keeps the runner's own settings out. Those mends were not read by another lab.
 
 Claude Opus 5.6 in Claude Code made the version of 23 December 2026. Before release, Gemini 4 Neon, a model of Google, read
-the changes in this version, and then the mends that followed from its reading.
+the changes in this version without running them, and then the mends that followed from its reading. Its last points were
+mended after that and not read again.
 
 ## Licence
 

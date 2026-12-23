@@ -594,7 +594,7 @@ class AgentBoardWakeTest(unittest.TestCase):
     def test_wait_timeout_on_missing_board_creates_no_directory(self):
         result = self.board("wait", "--timeout", "0", name="agent_b")
         self.assertEqual(result.returncode, 3)
-        self.assertEqual((result.stdout, result.stderr), ("", ""))
+        self.assertEqual((result.stdout, result.stderr), ("", f"agentboard: there is no board yet at {self.dir}\n"))
         self.assertFalse(self.dir.exists())
         self.assertIn("3 on timeout", self.board("wait", "--help").stdout)
 

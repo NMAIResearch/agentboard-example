@@ -144,20 +144,26 @@ def load(directory: Path | None = None, *, guarded: bool = False) -> tuple[list[
     return events, skipped
 
 
-def load_told() -> list[dict]:
-    """The events, for an answer that may find nothing. What could have hidden something is said on stderr: a board that is
-    not there, as with a mistyped AGENTBOARD_DIR, or lines that cannot be read."""
-    events, skipped = load()
-    if not events and not skipped and not (board_dir() / "board.jsonl").exists():
-        print(f"agentboard: there is no board yet at {board_dir()}", file=sys.stderr)
+def tell(directory: Path, skipped: int, *, starts: bool = False):
+    """What could have hidden something from the answer, on stderr: a board that is not there, as with a mistyped
+    AGENTBOARD_DIR, unless the command starts one and write_events says so, or lines that cannot be read."""
+    if not starts and not (directory / "board.jsonl").exists():
+        print(f"agentboard: there is no board yet at {directory}", file=sys.stderr)
     if skipped:
-        print(f"agentboard: {skipped} line{'s' if skipped != 1 else ''} of the board cannot be read, so something may be "
-              "missing here", file=sys.stderr)
+        print(f"agentboard: {skipped} line{'s' if skipped != 1 else ''} in {directory / 'board.jsonl'} cannot be read, so "
+              "something may be missing here. Ask the other agents before you rely on this answer", file=sys.stderr)
+
+
+def load_told(directory: Path | None = None, *, guarded: bool = False, starts: bool = False) -> list[dict]:
+    """The events, for an answer that may find nothing, and a word on what could have hidden something."""
+    directory = directory or board_dir()
+    events, skipped = load(directory, guarded=guarded)
+    tell(directory, skipped, starts=starts)
     return events
 
 
 def write_events(directory: Path, events: list[dict], new: list[dict], *, guarded: bool = False) -> list[dict]:
-    """Finish a board write while its caller holds the board lock."""
+    """Finish a board write while its caller holds the board lock. A new board is announced, for the folder may be a slip."""
     if not new:
         return []
     first = max((e["id"] for e in events), default=0) + 1
@@ -165,6 +171,7 @@ def write_events(directory: Path, events: list[dict], new: list[dict], *, guarde
     batch = [{"id": first + i, "ts": ts, **event} for i, event in enumerate(new)]
     data = "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in batch).encode()
     opener = plain_opener if guarded else os.open
+    fresh = not (directory / "board.jsonl").exists()
     fd = opener(directory / "board.jsonl", os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
     try:
         size = os.fstat(fd).st_size
@@ -181,6 +188,9 @@ def write_events(directory: Path, events: list[dict], new: list[dict], *, guarde
             os.fsync(fd)
         finally:
             os.close(fd)
+    if fresh:
+        print(f"agentboard: there was no board at {directory}, so this started a new one. If you already have a board, check "
+              "AGENTBOARD_DIR", file=sys.stderr)
     return batch
 
 
@@ -997,14 +1007,17 @@ def board_stamp(path: Path):
 def cmd_wait(args):
     name, directory = me(args), board_dir()
     deadline = None if args.timeout is None else time.monotonic() + args.timeout
-    previous, first = None, True
+    previous, first, told = None, True, 0
     while True:
         try:
             stamp = board_stamp(directory / "board.jsonl")
             if first or stamp != previous:
                 # Snapshot before loading, so an append during the read triggers another load.
-                previous, first = stamp, False
-                waiting = unread(load(directory)[0], name)
+                events, skipped = load(directory)
+                if first or skipped > told:
+                    tell(directory, skipped, starts=not first)
+                previous, first, told = stamp, False, skipped
+                waiting = unread(events, name)
                 if waiting:
                     for event in waiting:
                         read = shlex.join(["agentboard", "read", str(event["id"]), "--as", name])
@@ -1255,7 +1268,7 @@ def cmd_record_append(args):
                 before = compare_record(original, expected)
                 if (original and not original.endswith(b"\n")) or "\x00" in record_text(original):
                     raise Refused("the existing text file must end at a newline boundary")
-                events, _ = load(directory, guarded=True)
+                events = load_told(directory, guarded=True, starts=True)
                 for claim in claim_statuses(events, now()):
                     if not claim["stale"] and claim["from"] != name and overlaps(claim["path"], str(target)):
                         raise Refused(f"record is covered by an active claim from {claim['from']}")
@@ -1282,7 +1295,7 @@ def cmd_record_append(args):
 def cmd_record_head(args):
     directory, target, label = record_path(args.path)
     try:
-        events, _ = load(directory, guarded=True)
+        events = load_told(directory, guarded=True)
     except OSError as exc:
         raise Refused(f"cannot read the board's recorded head: {exc.strerror or exc}") from exc
     last, pending = record_history(events, label)
@@ -1411,7 +1424,7 @@ def cmd_claim(args):
             return []
         return [event]
 
-    load_told()
+    load_told(starts=True)
     written = append_batch(make)
     claim = existing or written[0]
     action = "refreshed" if refreshed else ("already yours:" if existing else "claimed")

@@ -1,6 +1,7 @@
 """Tests for what goes wrong in ordinary use: a board folder written in an odd form, a folder or a port that cannot be
 used, an interrupted wait, one harness started by another, session files that moved or cannot be read, an empty path,
 a mistyped name, and text with line breaks or control characters. Temporary folders only."""
+import hashlib
 import json
 import os
 import shlex
@@ -237,24 +238,66 @@ class OneLineTest(Slips):
 class DoubtTest(Slips):
     """An answer that finds nothing says so when something could have kept it from being found."""
 
+    def record(self, command, env=None):
+        """`record-append` or `record-head` on one shared record, with its digest taken now."""
+        log, line = self.put(self.root / "records/log.md", "first\n"), self.put(self.root / "line.txt", "second\n")
+        more = ["--expect", hashlib.sha256(log.read_bytes()).hexdigest(), "--line-file", str(line)]
+        return self.board(command, str(log), *(more if command == "record-append" else []), name="agent_b",
+                          env={"AGENTBOARD_RECORDS": str(log.parent), **(env or {})})
+
     def test_a_board_that_is_not_there_is_named(self):
         self.board("claim", str(self.project), name="agent_a")
         typo = {"AGENTBOARD_DIR": str(self.root / "baord")}
-        for command in (["check", str(self.project)], ["claims"], ["inbox"]):
+        told = f"agentboard: there is no board yet at {self.root / 'baord'}\n"
+        for command in (["check", str(self.project)], ["claims"], ["inbox"], ["wait", "--timeout", "0.1", "--interval", "0.02"]):
             with self.subTest(command=command):
                 run = self.board(*command, name="agent_b" if command != ["claims"] else None, env=typo)
-                self.assertIn(f"agentboard: there is no board yet at {self.root / 'baord'}", run.stderr)
+                self.assertEqual((run.returncode, run.stderr), (3 if command[0] == "wait" else 0, told))
+        self.assertEqual(self.record("record-head", typo).stderr, told)
         self.assertFalse((self.root / "baord").exists())
         self.assertEqual(self.board("check", str(self.project), name="agent_a").stderr, "")
+
+    def test_a_command_that_starts_a_new_board_says_so_once(self):
+        commands = {"status": ["status", "at work"], "post": ["post", "all", "hello"], "done": ["done", "ready"],
+                    "claim": ["claim", str(self.project)], "record-append": None}
+        for slip, command in commands.items():
+            with self.subTest(command=slip):
+                env = {"AGENTBOARD_DIR": str(self.root / slip)}
+                run = self.board(*command, name="agent_b", env=env) if command else self.record(slip, env)
+                self.assertEqual((run.returncode, run.stderr), (0, f"agentboard: there was no board at {self.root / slip}, so "
+                                 "this started a new one. If you already have a board, check AGENTBOARD_DIR\n"))
+                self.assertEqual(self.board("status", "again", name="agent_b", env=env).stderr, "")
 
     def test_a_claim_on_a_damaged_line_is_not_passed_over_in_silence(self):
         self.board("claim", str(self.project), name="agent_a")
         file = self.dir / "board.jsonl"
         file.write_bytes(file.read_bytes()[:-20] + b"\n")
-        for command in (["check", str(self.project)], ["claims"], ["inbox"], ["claim", str(self.project)]):
+        told = (f"agentboard: 1 line in {file} cannot be read, so something may be missing here. Ask the other agents before you "
+                "rely on this answer\n")
+        for command in (["check", str(self.project)], ["claims"], ["inbox"], ["claim", str(self.project)],
+                        ["wait", "--timeout", "0.1", "--interval", "0.02"]):
             with self.subTest(command=command):
-                run = self.board(*command, name="agent_b" if command != ["claims"] else None)
-                self.assertIn("agentboard: 1 line of the board cannot be read, so something may be missing here", run.stderr)
+                self.assertEqual(self.board(*command, name="agent_b" if command != ["claims"] else None).stderr, told)
+        for command in ("record-append", "record-head"):
+            with self.subTest(command=command):
+                self.assertEqual(self.record(command).stderr, told)
+
+    def test_wait_tells_of_a_line_damaged_while_it_waits(self):
+        argv = [sys.executable, "-I", "-B", str(HERE / "agentboard.py"), "wait", "--interval", "0.02", "--timeout", "8", "--as",
+                "agent_b"]
+        with subprocess.Popen(argv, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as proc:
+            self.addCleanup(proc.kill)
+            self.assertIn("there is no board yet", proc.stderr.readline())  # it has read once
+            self.board("status", "the board is there", name="agent_a")
+            with (self.dir / "board.jsonl").open("ab") as f:
+                f.write(b'{"id":2,"type":"msg","to":"agent_b"\n')
+            self.assertIn("agentboard: 1 line in", proc.stderr.readline())
+            self.board("status", "still here", name="agent_a")
+            self.board("post", "agent_b", "a whole message", name="agent_a")
+            out, more = proc.communicate(timeout=8)
+        self.assertEqual((proc.returncode, more), (0, ""))
+        self.assertIn("a whole message", out)
 
     def test_a_path_with_nothing_at_it_is_marked(self):
         for path in (str(self.project) + "s", str(self.root / "pro*")):
