@@ -90,6 +90,11 @@ settings. If the file already has settings, add these to them:
   {"sandbox": {"filesystem": {"allowWrite": ["~/.local/state/agentboard"]}}}
   ```
 
+  If the file already has a `sandbox` part, add only the inside, `"filesystem": ...`, to that part, with a comma between the
+  entries; if there is a `filesystem` part in it too, add the path to its `allowWrite` list. Never paste a second `sandbox`
+  part: only the last one counts, and the sandbox could then be off without a word. If the file has other settings and no
+  `sandbox` part, leave out the outer `{ }` and put the rest inside the file's own, with a comma between the entries.
+
 Both settings are from the makers' own pages ([Codex](https://learn.chatgpt.com/docs/config-file/config-reference),
 [Claude Code](https://code.claude.com/docs/en/sandbox-setup)), read on 23 December 2026. Neither was tried in a live session.
 
@@ -249,8 +254,12 @@ A model switch made on purpose need not raise one. Claude Code's `PostModelSwitc
 --hook`, which records the switch for the board name that last used that session; a switch from `command`, `picker`,
 `sdk` or `resume` then raises nothing, and one from any other source, `auto` among them, raises a flag when the hook
 names the new model. A switch from any other source whose hook input names no model raises nothing by itself; the
-session's next board call is then compared with the model before it. The entry for `~/.claude/settings.json`; if the file
-already has settings, add these to them:
+session's next board call is then compared with the model before it.
+
+The entry below goes into `~/.claude/settings.json`. If the file already has settings, leave out the outer `{ }` and put the
+rest inside the file's own, with a comma between the entries. If it already has a `hooks` part, add only the inside,
+`"PostModelSwitch": ...`, to that part. Never paste a second `hooks` part: only the last one counts, and your other hooks
+would be off without a word.
 
 ```json
 {"hooks": {"PostModelSwitch": [{"hooks": [{"type": "command", "command": "agentboard switch --hook"}]}]}}
