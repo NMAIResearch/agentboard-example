@@ -74,8 +74,10 @@ RECORD_MISMATCH = 4
 WAIT_PREVIEW = 120
 PORT = 7101
 FRAME_ANCESTORS = "http://127.0.0.1:5280 http://localhost:5280"
-SESSION_VARS = ("AGENTBOARD_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "KIMI_SESSION_ID")
+SESSION_VARS = {"claude-code": ("CLAUDE_CODE_SESSION_ID",), "codex": ("CODEX_THREAD_ID", "CODEX_SESSION_ID"),
+                "kimi": ("KIMI_SESSION_ID",)}
 SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,80}")
+CONTROL = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")  # those that str.split() does not take as space
 HARNESSES = {"claude": "claude-code", "codex": "codex", "kimi": "kimi", "agy": "antigravity", "antigravity": "antigravity",
              "gemini": "gemini", "hermes": "hermes", "cline": "cline"}
 # The pinned line, acknowledgements, closed threads and the model flag
@@ -104,7 +106,12 @@ class RecordMismatch(Refused):
 
 
 def board_dir() -> Path:
-    return Path(os.environ.get("AGENTBOARD_DIR", DEFAULT_DIR))
+    """The board's folder. Every session has to reach the same one, whatever folder it works in: so `~` is expanded, an
+    empty setting is no setting, and a path that depends on the working folder is refused."""
+    path = Path(os.path.expanduser(os.environ.get("AGENTBOARD_DIR") or DEFAULT_DIR))
+    if not path.is_absolute():
+        raise Refused(f"AGENTBOARD_DIR must be a whole path, not {str(path)!r}, or each working folder gets its own board")
+    return path
 
 
 def now() -> dt.datetime:
@@ -225,13 +232,17 @@ def harness(env=None, chain=None) -> str:
 
 
 def session(env=None, procs=None) -> str:
-    """The harness's own session id where the environment gives one, else pid<PID>-<start> for the nearest ancestor
-    process named after a known harness, or for the parent process when there is none. Declared, not authenticated."""
+    """AGENTBOARD_SESSION, else the harness's own session id where the environment gives one, else pid<PID>-<start> for the
+    nearest ancestor process named after a known harness, or for the parent process when there is none. A harness started
+    by another can inherit the other's variable, so a known harness's own variables are the only ones read for it.
+    Declared, not authenticated."""
     env = os.environ if env is None else env
-    for key in SESSION_VARS:
+    procs = processes() if procs is None else procs
+    name = harness(env, [argv for _, _, argv in procs])
+    known = SESSION_VARS.get(name, ()) if name in HARNESSES.values() else sum(SESSION_VARS.values(), ())
+    for key in ("AGENTBOARD_SESSION", *known):
         if env.get(key):
             return env[key][:80]
-    procs = processes() if procs is None else procs
     for pid, start, argv in procs:
         if any(os.path.basename(arg) in HARNESSES for arg in argv[:2]):
             return f"pid{pid}-{start}"
@@ -341,6 +352,10 @@ def claude_records(text: str) -> dict:
     return out
 
 
+def codex_home(home: Path, env) -> Path:
+    return Path(env.get("CODEX_HOME") or home / ".codex")
+
+
 def session_record(harness_name: str, sid: str | None, home: Path, env, extra=None,
                    since: int | None = None) -> tuple[str | None, str | None]:
     """Model and effort from the harness's own record of this session: Claude Code's transcript and the effort it
@@ -350,23 +365,26 @@ def session_record(harness_name: str, sid: str | None, home: Path, env, extra=No
     effort = env.get("CLAUDE_EFFORT") or None if harness_name == "claude-code" else None
     if not sid or not SAFE_ID.fullmatch(sid):
         return None, effort
-    if harness_name == "claude-code":
-        for path in (home / ".claude" / "projects").glob(f"*/{sid}.jsonl"):
-            text, record_at = read_span(path, since)
-            found = claude_records(text)
-            if extra is not None:
-                extra.update({k: found[k] for k in ("requested", "fallback", "stopped") if k in found})
-                extra["record_at"] = record_at
-            return found.get("model"), effort
-    if harness_name == "codex":
-        for path in (home / ".codex" / "sessions").glob(f"*/*/*/rollout-*-{sid}.jsonl"):
-            for row in reversed(tail_text(path).splitlines()):
-                if '"turn_context"' in row:
-                    try:
-                        payload = json.loads(row).get("payload", {})
-                    except ValueError:
-                        continue
-                    return payload.get("model"), payload.get("effort")
+    try:
+        if harness_name == "claude-code":
+            for path in (Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude") / "projects").glob(f"*/{sid}.jsonl"):
+                text, record_at = read_span(path, since)
+                found = claude_records(text)
+                if extra is not None:
+                    extra.update({k: found[k] for k in ("requested", "fallback", "stopped") if k in found})
+                    extra["record_at"] = record_at
+                return found.get("model"), effort
+        if harness_name == "codex":
+            for path in codex_home(home, env).glob(f"sessions/*/*/*/rollout-*-{sid}.jsonl"):
+                for row in reversed(tail_text(path).splitlines()):
+                    if '"turn_context"' in row:
+                        try:
+                            payload = json.loads(row).get("payload", {})
+                        except ValueError:
+                            continue
+                        return payload.get("model"), payload.get("effort")
+    except OSError:
+        pass  # a file or folder that cannot be read: the next source has its turn
     return None, effort
 
 
@@ -386,12 +404,12 @@ def yaml_pair(text: str, top: str, key: str) -> str | None:
     return None
 
 
-def configured(harness_name: str, home: Path) -> tuple[str | None, str | None]:
+def configured(harness_name: str, home: Path, env) -> tuple[str | None, str | None]:
     """Model and effort from the harness's configured default: what a new session would start with, not proof of
     what this one runs."""
     try:
         if harness_name == "codex":
-            c = tomllib.loads((home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+            c = tomllib.loads((codex_home(home, env) / "config.toml").read_text(encoding="utf-8"))
             return c.get("model"), c.get("model_reasoning_effort")
         if harness_name == "kimi":
             c = tomllib.loads((home / ".kimi-code" / "config.toml").read_text(encoding="utf-8"))
@@ -433,7 +451,7 @@ def runtime(harness_name: str, sid: str | None, env=None, procs=None, home=None,
     sources = (("declared", lambda: (env.get("AGENTBOARD_MODEL"), env.get("AGENTBOARD_EFFORT"))),
                ("session", lambda: session_record(harness_name, sid, home, env, found, since)),
                ("flags", lambda: flags(argv)),
-               ("config", lambda: configured(harness_name, home)))
+               ("config", lambda: configured(harness_name, home, env)))
     out = {}
     for source, read in sources:
         model, effort = read()
@@ -532,6 +550,8 @@ def no_note(command: str) -> int:
 
 
 def canonical(path: str) -> str:
+    if not path.strip():
+        raise Refused("the path is empty")
     return os.path.realpath(os.path.expanduser(path))
 
 
@@ -791,7 +811,8 @@ def short(path: str) -> str:
 
 
 def flat(text: str) -> str:
-    return " ".join(text.split())
+    """The text on one line, without the control characters that a terminal would act on."""
+    return " ".join(CONTROL.sub("", text).split())
 
 
 def clip(text: str, width: int = 74) -> str:
@@ -799,7 +820,7 @@ def clip(text: str, width: int = 74) -> str:
 
 
 def noted(event: dict) -> str:
-    return f": {event['note']}" if event.get("note") else ""
+    return f": {flat(str(event['note']))}" if event.get("note") else ""
 
 
 def message_kind(event: dict) -> str:
@@ -831,7 +852,10 @@ def cmd_post(args):
 
     event, _ = append(event, guard)
     print(f"posted #{event['id']} to {to}")
-    if to in retired_names(load()[0]):
+    events = load()[0]
+    if to != "all" and not any(e["from"] == to for e in events):
+        print(f"note: nothing on the board is from {to} yet: check the name")
+    if to in retired_names(events):
         print(f"note: {to} is retired, so nobody reads that inbox; anything {to} does on the board brings the name back")
 
 
@@ -1523,7 +1547,9 @@ def cmd_clear(args):
 def cmd_switch(args):
     """Claude Code's PostModelSwitch settings hook: its input on stdin (session_id, from_model, to_model, source),
     stored for the board name that last used that session. It never fails the hook: a missing or unusable input, or a
-    session no board name has used, writes nothing and exits 0 with a line saying why."""
+    session no board name has used, writes nothing and exits 0 with a line saying why. The line goes to stderr, because
+    Claude Code gives this hook's stdout to the model."""
+    say = lambda line: print(line, file=sys.stderr)  # noqa: E731
     if not args.hook:
         raise Refused("switch reads Claude Code's PostModelSwitch hook input on stdin: run it as switch --hook")
     try:
@@ -1532,13 +1558,13 @@ def cmd_switch(args):
         data = None
     sid = data.get("session_id") if isinstance(data, dict) else None
     if not isinstance(sid, str) or not SAFE_ID.fullmatch(sid):
-        print("agentboard switch: no usable session_id in the hook input; nothing written")
+        say("agentboard switch: no usable session_id in the hook input; nothing written")
         return 0
     text = lambda k, n: str(data[k])[:n] if isinstance(data.get(k), str) and data[k].strip() else None  # noqa: E731
     event = {"type": "switch", "session": sid, "was": text("from_model", 80), "now": text("to_model", 80),
              "source": text("source", 40) or "unknown"}
     if not any(e.get("session") == sid for e in load()[0]):
-        print(f"agentboard switch: no board name has used session {tag(sid)}; nothing written")
+        say(f"agentboard switch: no board name has used session {tag(sid)}; nothing written")
         return 0
 
     def guard(events, ev):
@@ -1550,9 +1576,9 @@ def cmd_switch(args):
     try:
         event, _ = append(event, guard)
     except LookupError:
-        print(f"agentboard switch: no board name has used session {tag(sid)}; nothing written")
+        say(f"agentboard switch: no board name has used session {tag(sid)}; nothing written")
         return 0
-    print(f"switch recorded for {event['from']}: {event['was']} to {event['now']} ({event['source']})")
+    say(f"switch recorded for {event['from']}: {event['was']} to {event['now']} ({event['source']})")
     return 0
 
 
@@ -1574,7 +1600,7 @@ def cmd_who(args):
                  f"one acts as {r['name']}") if r["sessions"] > 1 else ""
         flag = f", MODEL {flag_words(r['flag'])} (flag {r['flag']['id']})," if r["flag"] else ""
         print(f"{r['name']} ({ident(r)}){flag} seen {ago(r['last'])}{quiet}{claims}{twice}: "
-              f"{r['status'] or 'no status'}")
+              f"{flat(r['status']) or 'no status'}")
         for claim in stale.get(r["name"], []):
             print("  " + stale_line(claim))
     if hidden:
@@ -2320,10 +2346,16 @@ def main(argv=None) -> int:
     command("serve", cmd_serve, "read-only live page on 127.0.0.1").add_argument("--port", type=int, default=PORT)
     args = ap.parse_args(argv)
     try:
+        board_dir()  # refused here, so that `serve` does not start on a wrong folder
         return args.func(args) or 0
     except Refused as exc:
         print(f"agentboard: {exc}", file=sys.stderr)
         return RECORD_MISMATCH if isinstance(exc, RecordMismatch) else 1
+    except OSError as exc:
+        print(f"agentboard: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

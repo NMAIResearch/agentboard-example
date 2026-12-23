@@ -16,7 +16,7 @@ import agentboard
 class PackageDefaultsTest(unittest.TestCase):
     def probe(self, override=None):
         with tempfile.TemporaryDirectory() as temp:
-            home = Path(temp) / "home"
+            home = Path(temp).resolve() / "home"
             env = {k: v for k, v in os.environ.items() if not k.startswith("AGENTBOARD_")}
             env["HOME"] = str(home)
             if override is not None:

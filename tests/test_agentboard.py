@@ -30,7 +30,7 @@ for k in range(25):
 class AgentBoardTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name).resolve()
         self.dir, self.work = root / "board", root / "work"
         self.work.mkdir()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTBOARD_", "CLAUDE", "CODEX_", "KIMI"))}
@@ -47,7 +47,8 @@ class AgentBoardTest(unittest.TestCase):
         return [json.loads(line) for line in (self.dir / "board.jsonl").read_text().splitlines()]
 
     def test_message_reaches_its_recipient_once(self):
-        self.assertEqual(self.board("post", "agent_b", "hello", "agent_b", name="agent_a").stdout.strip(), "posted #1 to agent_b")
+        self.assertEqual(self.board("post", "agent_b", "hello", "agent_b", name="agent_a").stdout.splitlines(),
+                         ["posted #1 to agent_b", "note: nothing on the board is from agent_b yet: check the name"])
         self.assertIn("agent_a > agent_b: hello agent_b", self.board("inbox", name="agent_b").stdout)
         self.assertEqual(self.board("inbox", name="agent_b").stdout.strip(), "no unread messages")
         self.assertEqual(self.board("inbox", name="agent_a").stdout.strip(), "no unread messages")
@@ -182,8 +183,8 @@ class AgentBoardTest(unittest.TestCase):
             self.assertEqual(agentboard.leads(), ("lead",))
 
     def test_a_name_typed_with_capitals_or_spaces_is_one_agent(self):
-        self.assertEqual(self.board("post", "Bob Smith", "hello", name="Alice  Jones").stdout.strip(),
-                         "posted #1 to bob-smith")
+        self.assertEqual(self.board("post", "Bob Smith", "hello", name="Alice  Jones").stdout.splitlines(),
+                         ["posted #1 to bob-smith", "note: nothing on the board is from bob-smith yet: check the name"])
         event = self.events()[-1]
         self.assertEqual((event["from"], event["to"]), ("alice-jones", "bob-smith"))
         self.assertIn("alice-jones > bob-smith: hello", self.board("inbox", name="bob smith").stdout)

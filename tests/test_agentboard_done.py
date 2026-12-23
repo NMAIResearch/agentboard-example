@@ -181,10 +181,11 @@ class DoneTest(unittest.TestCase):
     def test_write_failure_reports_no_success_and_closes_descriptors(self):
         self.claim("a")
         with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as error, \
                 mock.patch.object(agentboard.os, "write", return_value=0), \
                 mock.patch.object(agentboard.os, "close", wraps=os.close) as close:
-            with self.assertRaisesRegex(OSError, "short write"):
-                agentboard.main(["done", "finished", "--as", "agent_a"])
+            self.assertEqual(agentboard.main(["done", "finished", "--as", "agent_a"]), 1)
+        self.assertIn("short write", error.getvalue())
         self.assertEqual(output.getvalue(), "")
         self.assertEqual(close.call_count, 1)
         self.assertEqual(len(self.events()), 1)

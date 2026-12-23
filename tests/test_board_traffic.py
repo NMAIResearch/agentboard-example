@@ -2,6 +2,8 @@
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -64,6 +66,23 @@ class TrafficTest(unittest.TestCase):
             board_traffic.main(["--day", "2026-11-11", "--board", str(b)])
         self.assertIn("1 posts, 14 characters", out.getvalue())
         self.assertNotIn("private", out.getvalue())
+
+    def test_the_default_folder_is_named_as_the_board_names_it(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = {**os.environ, "HOME": home}
+            for value, place in (("~/board", "board"), ("", ".local/state/agentboard"), ("rel", "rel")):
+                with self.subTest(value=value):
+                    folder = Path(home, place)
+                    folder.mkdir(parents=True)
+                    (folder / "board.jsonl").write_text(self.line(1, "2026-11-11T10:00:00+00:00"))
+                    run = subprocess.run([sys.executable, "-I", "-B", str(HERE / "board_traffic.py"), "--day", "2026-11-11"],
+                                         env={**env, "AGENTBOARD_DIR": value}, cwd=home, capture_output=True, text=True, timeout=30)
+                    if value == "rel":
+                        self.assertEqual((run.returncode, run.stdout), (1, ""))
+                        self.assertRegex(run.stderr, r"\Aboard_traffic: AGENTBOARD_DIR must be a whole path.*\n\Z")
+                    else:
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertIn("1 posts", run.stdout)
 
 
 if __name__ == "__main__":

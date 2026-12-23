@@ -534,7 +534,8 @@ class SwitchTest(Cli):
         self.seat("s1", answer(OPUS))
         self.ok("status", "working", name="agent-b", env=self.claude("s1"))
         r = self.hook(session_id="s1", from_model=OPUS, to_model=FABLE, requested_model=FABLE, source="picker")
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, f"switch recorded for agent-b: {OPUS} to {FABLE} (picker)"))
+        self.assertEqual((r.returncode, r.stdout, r.stderr.strip()),
+                         (0, "", f"switch recorded for agent-b: {OPUS} to {FABLE} (picker)"))
         e = self.events()[-1]
         self.assertEqual((e["type"], e["from"], e["session"], e["was"], e["now"], e["source"]),
                          ("switch", "agent-b", "s1", OPUS, FABLE, "picker"))
@@ -549,8 +550,8 @@ class SwitchTest(Cli):
     def test_nothing_is_written_without_a_known_session_or_usable_input(self):
         for stdin in ("", "not json", "[1]", json.dumps({"session_id": "../x"}), json.dumps({"session_id": "s9", "to_model": OPUS})):
             r = self.board("switch", "--hook", stdin=stdin)
-            self.assertEqual(r.returncode, 0, stdin)
-            self.assertIn("nothing written", r.stdout)
+            self.assertEqual((r.returncode, r.stdout), (0, ""), stdin)
+            self.assertIn("nothing written", r.stderr)
             self.assertIsNone(self.raw())
         self.assertFalse(self.dir.exists())
         self.refused("switch", reason="run it as switch --hook")

@@ -19,6 +19,14 @@ import sys
 from pathlib import Path
 
 
+def board_dir() -> Path:
+    """The board's folder, by the same rules as in `agentboard.py`."""
+    path = Path(os.path.expanduser(os.environ.get("AGENTBOARD_DIR") or "~/.local/state/agentboard"))
+    if not path.is_absolute():
+        sys.exit(f"board_traffic: AGENTBOARD_DIR must be a whole path, not {str(path)!r}")
+    return path
+
+
 def events(board: Path) -> tuple[list[dict], int]:
     rows, skipped = [], 0
     with open(board / "board.jsonl", "rb") as handle:
@@ -74,10 +82,10 @@ def count(rows: list[dict], day: dt.date) -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--day", required=True, type=dt.date.fromisoformat, help="the UTC day, as YYYY-MM-DD")
-    ap.add_argument("--board", type=Path, default=Path(os.environ.get("AGENTBOARD_DIR", Path.home() / ".local/state/agentboard")))
+    ap.add_argument("--board", type=Path)
     ap.add_argument("--json", action="store_true", help="print the counts as JSON")
     a = ap.parse_args(argv)
-    rows, skipped = events(a.board)
+    rows, skipped = events(a.board or board_dir())
     result = {**count(rows, a.day), "board_lines_skipped": skipped}
     if a.json:
         print(json.dumps(result, indent=1))
