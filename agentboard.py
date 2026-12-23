@@ -779,7 +779,7 @@ def agents(events: list[dict], retired: bool = False) -> list[dict]:
         if e.get("model") or e.get("effort"):
             row["model"], row["effort"], row["model_from"] = e.get("model"), e.get("effort"), e.get("model_from")
         if e["type"] == "status":
-            row["status"], row["status_ts"] = e.get("text", ""), e["ts"]
+            row["status"], row["status_ts"] = e.get("text") or "", e["ts"]
         if e.get("session") and parse(e["ts"]) > hour:
             recent.setdefault(e["from"], {})[e["session"]] = None
     claims = active_claims(events)
@@ -807,6 +807,8 @@ def ago(ts: str) -> str:
 
 
 def short(path: str) -> str:
+    """The path on one line, `~` for the home folder and `?` for a character that does not print."""
+    path = "".join(c if c.isprintable() else "?" for c in path)
     return "~/" + path[len(HOME_ROOT) + 1:] if path.startswith(HOME_ROOT + os.sep) else path
 
 

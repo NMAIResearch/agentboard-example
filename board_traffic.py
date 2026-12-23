@@ -85,7 +85,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--board", type=Path)
     ap.add_argument("--json", action="store_true", help="print the counts as JSON")
     a = ap.parse_args(argv)
-    rows, skipped = events(a.board or board_dir())
+    try:
+        rows, skipped = events(a.board or board_dir())
+    except OSError as exc:
+        sys.exit(f"board_traffic: {exc}")
     result = {**count(rows, a.day), "board_lines_skipped": skipped}
     if a.json:
         print(json.dumps(result, indent=1))

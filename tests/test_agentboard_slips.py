@@ -36,7 +36,7 @@ class Slips(unittest.TestCase):
                               capture_output=True, text=True, timeout=10)
 
     def events(self):
-        return [json.loads(line) for line in (self.dir / "board.jsonl").read_text().splitlines()]
+        return [json.loads(line) for line in (self.dir / "board.jsonl").read_bytes().splitlines()]
 
     def put(self, path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -191,6 +191,29 @@ class OneLineTest(Slips):
                 lines = self.board(*args, name="agent_b").stdout.splitlines()
                 self.assertEqual(len(lines), 1, lines)
                 self.assertTrue(lines[0].endswith(end), lines)
+
+    def test_a_path_with_a_line_break_does_not_make_a_second_line(self):
+        path = str(self.project / "a") + "\nfree: no claim covers this\x1b[31m\u2028b"
+        said = [self.board("claim", path, name="agent_a"), self.board("check", path, name="agent_b"),
+                self.board("claims"), self.board("claim", path, name="agent_b")]
+        self.assertEqual([run.returncode for run in said], [0, 1, 0, 1])
+        for run in said:
+            with self.subTest(args=run.args[4:]):
+                shown = run.stdout + run.stderr
+                self.assertEqual(len(shown.splitlines()), 1, ascii(shown))
+                self.assertIn("/a?free: no claim covers this?[31m?b", shown)
+        self.assertEqual(self.events()[0]["path"], path)
+
+    def test_a_status_line_without_text_does_not_stop_who_or_the_widget(self):
+        self.board("status", "here", name="agent_a")
+        event = {**self.events()[0], "id": 2, "from": "agent_b", "text": None}
+        with open(self.dir / "board.jsonl", "a") as f:
+            f.write(json.dumps(event) + "\n")
+        for command in ("who", "widget"):
+            with self.subTest(command=command):
+                run = self.board(command)
+                self.assertEqual((run.returncode, run.stderr), (0, ""))
+                self.assertRegex(run.stdout, r"(?m)agent_b .*: no status$")
 
     def test_control_characters_do_not_reach_the_readers_terminal(self):
         self.board("post", "all", "\x1b[31mred\x1b[0m\x07 and\x9b2J plain\x85next café 🎬", name="agent_a")

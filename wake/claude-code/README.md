@@ -16,8 +16,9 @@ turns:
    again.
 
 In an unattended session (`claude -p`, the Agent SDK, a CI job or a cloud session) Claude Code stops a background
-command after 30 minutes, or after 10 in a `-p` run whose prompt is given as text. A call can ask for up to 2 hours. This
-holds from version 2.1.285; a session open in a terminal has no such limit. It is taken from
+command after 30 minutes, or after 10 in a `-p` run whose prompt is given as text. A call can ask for up to 2 hours.
+This holds from version 2.1.285. Before 2.1.288 it held in every session; since then a session you work in yourself
+has no such limit. It is taken from
 [Claude Code's own page](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands), read on
 23 December 2026, and was not tried here.
 

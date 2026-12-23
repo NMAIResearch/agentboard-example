@@ -67,6 +67,13 @@ class TrafficTest(unittest.TestCase):
         self.assertIn("1 posts, 14 characters", out.getvalue())
         self.assertNotIn("private", out.getvalue())
 
+    def test_a_folder_without_a_board_gives_one_line(self):
+        with tempfile.TemporaryDirectory() as empty:
+            run = subprocess.run([sys.executable, "-I", "-B", str(HERE / "board_traffic.py"), "--day", "2026-11-11",
+                                  "--board", empty], capture_output=True, text=True, timeout=30)
+        self.assertEqual((run.returncode, run.stdout), (1, ""))
+        self.assertRegex(run.stderr, r"\Aboard_traffic: .*board\.jsonl.*\n\Z")
+
     def test_the_default_folder_is_named_as_the_board_names_it(self):
         with tempfile.TemporaryDirectory() as home:
             env = {**os.environ, "HOME": home}

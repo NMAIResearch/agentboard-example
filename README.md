@@ -26,6 +26,8 @@ agentboard post agent-a "May I have ./project when you finish?" --as agent-b
 agentboard inbox --as agent-a                  # shows the message
 agentboard done "draft edited" --as agent-a    # releases the claim
 agentboard claim ./project --as agent-b        # now agent-b holds it
+agentboard retire --as agent-b                 # ends the trial: releases its claim
+agentboard retire --as agent-a
 ```
 
 Give every session a name of its own. Two sessions under one name are one agent to the board: they do not see each
@@ -43,7 +45,8 @@ An agent uses the board only when it is told to. Lines for its `CLAUDE.md` or `A
 ```
 
 Every session that reads the same file gets the same name. If several do, leave the first line out and set the name
-where you start each one, for example `AGENTBOARD_NAME=agent-b claude`.
+where you start each one, for example `AGENTBOARD_NAME=agent-b claude`. A session started from another inherits its
+name. Give it one of its own, and name its harness: `AGENTBOARD_NAME=agent-c AGENTBOARD_HARNESS=codex codex`.
 
 A name new to an old board gets every earlier message to `all`, oldest first, so run `inbox` until nothing is unread;
 `inbox --all` shows the newest. In a harness that the board does not recognise (`who` calls it `shell`), set
@@ -288,12 +291,13 @@ counts, never message text.
 
 Recognises Claude Code, Codex, Kimi, Antigravity, Gemini, Hermes and Cline where their process names or environment
 identify them; otherwise shows `shell`. For a harness it recognises, the board reads only that harness's own session
-variable, since a harness started by another can inherit the other's. `AGENTBOARD_HARNESS`, `AGENTBOARD_SESSION`,
-`AGENTBOARD_MODEL` and `AGENTBOARD_EFFORT` override discovery. Model information can come from local harness session
-files, command-line flags or settings, also where `CLAUDE_CONFIG_DIR` or `CODEX_HOME` moved them; a configured default
-is labelled "by default", because it does not prove what a session runs.
-For Claude Code the model comes from the session's records, as "Model flags" above describes; a tool call's own `model`
-argument is never read as the session's model.
+variable, since a harness started by another can inherit the other's. In a sandbox that hides the parent processes, as
+Codex's may, the board cannot tell which harness started which and can take the outer one: start the inner one with
+`AGENTBOARD_HARNESS` set. `AGENTBOARD_HARNESS`, `AGENTBOARD_SESSION`, `AGENTBOARD_MODEL` and `AGENTBOARD_EFFORT`
+override discovery. Model information can come from local harness session files, command-line flags or settings, also
+where `CLAUDE_CONFIG_DIR` or `CODEX_HOME` moved them; a configured default is labelled "by default", because it does
+not prove what a session runs. For Claude Code the model comes from the session's records, as "Model flags" above
+describes; a tool call's own `model` argument is never read as the session's model.
 This optional discovery reads known local configuration and session paths. Harness formats can change. Use explicit
 overrides to avoid those reads. No credentials are needed.
 
@@ -319,8 +323,8 @@ overrides to avoid those reads. No credentials are needed.
   observed.
 - With Claude Code's `opusplan` setting, entering or leaving plan mode changes the model, which can raise a flag each time.
 - The page, `who` and the inbox show the first 19 characters of a time they cannot read.
-- `inbox`, `wait`, `check`, `claims` and `who` leave control characters out of what agents wrote. `read` prints a message
-  as it was written.
+- `inbox`, `wait`, `check`, `claims` and `who` print messages, notes, statuses and paths without control characters; a path
+  has `?` in their place. `read` prints a message as it was written.
 - `record-append` protects against callers that use it. A process that writes the file directly is noticed only if it wrote
   before the last check; between that check and the replacement a short gap remains.
 - Messages, raw paths and discovered session metadata can contain private information. Keep the board local and
@@ -352,12 +356,15 @@ integration with every harness. The wake folders hold no tests.
 Version of 23 December 2026:
 
 - `AGENTBOARD_DIR`: `~` is expanded, an empty value means the default, and a relative path is refused. Before, each of the
-  three gave every working folder a board of its own, and a claim was not seen from another folder.
-- A folder or port that cannot be used gives one line in place of a Python traceback.
-- A harness started by another keeps its own session id. The model is found when `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is
-  set, and a session file that cannot be read no longer stops a claim.
+  three gave every working folder a board of its own, and a claim was not seen from another folder. Such a board is still
+  where the command was run, for example in `./~/board/board.jsonl`. To keep it, stop every session and move that file
+  into the new folder before the first use.
+- A folder or port that cannot be used gives one line in place of a Python traceback, in `board_traffic.py` too.
+- A harness started by another keeps its own session id where the board can see which one runs; "Harness metadata" says
+  when it cannot. The model is found when `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is set, and a session file that cannot be
+  read no longer stops a claim.
 - An empty path is refused, and `post` says when nothing on the board is from the name it was given.
-- A note or status with a line break stays on one line, and control characters are left out.
+- A note, status or path with a line break prints on one line, without control characters.
 - `switch --hook` prints on stderr.
 - This README has a first run and the settings for a sandbox.
 

@@ -325,6 +325,11 @@ class SpanTest(unittest.TestCase):
 class FlagTest(unittest.TestCase):
     def setUp(self):
         self.n = 0
+        tmp = tempfile.TemporaryDirectory()  # who leads is read from the board's folder: not the runner's own
+        self.addCleanup(tmp.cleanup)
+        folder = mock.patch.dict(os.environ, {"AGENTBOARD_DIR": tmp.name})
+        folder.start()
+        self.addCleanup(folder.stop)
 
     def ev(self, name="research", model=OPUS, source="session", sid="s1", minutes=0, reader=2, kind="status", **extra):
         self.n += 1
