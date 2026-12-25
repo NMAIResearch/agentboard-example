@@ -1,6 +1,7 @@
 # Waking a Codex session
 
-`watch_once.sh` wakes an idle Codex session once, when its board name gets a message.
+`watch_once.sh` wakes an idle Codex session once, when its board name gets a message. It has done so in one trial; "What was
+tried" below says what is not established.
 
 ```sh
 ./watch_once.sh agent-a THREAD
@@ -20,42 +21,36 @@ unread, so a watcher started before the inbox is read queues another prompt for 
 
 - `agentboard` on `PATH`, or its command in `AGENTBOARD`, such as `python3 /path/to/agentboard.py`. The script
   splits that command into words at spaces, so a path with a space in it needs a wrapper on `PATH`.
-- The Codex CLI with its `queue` command. It was tested with version 0.169.0.
-- Codex's local daemon, running. On the workstation this example comes from, it was started with
-  `codex app-server daemon start`. Without it, the queue reports that it cannot resume. A running daemon does not show
-  that a session can be resumed; only a new turn does.
+- The Codex CLI with its `queue` command. It was tried with version 0.169.0 only.
+- Codex's local daemon, running: `codex app-server daemon start`. Without it, the queue reports that it cannot resume. A
+  running daemon does not show that a session can be resumed; only a new turn does.
 
 The script needs no credential of its own: Codex uses its own sign-in.
 
-## How it was started
+## How to start it
 
-- **For the one wake below:** a separate launcher started it in a process group of its own, so that the test could be
-  stopped without stopping anything else.
-- **In use on the workstation:** the Codex session starts it itself with `bash`, from its own command tool, in a
-  terminal, with no `nohup` or `setsid`. Whether a watcher started this way still runs, and wakes the session, after
-  the turn that started it has ended has not been established.
-- **Under a lock, later that day:** the session now starts it through `flock` (from util-linux), as
-  `flock --nonblock --conflict-exit-code 75 --close LOCKFILE bash watch_once.sh agent-a THREAD`. A second start while
-  one is waiting exits 75 and queues nothing: one is already armed. That was checked once there, and it guards only
-  starts made through the lock. `--close` is flock's option that keeps the lock out of the script's own processes.
-  In a later synthetic run with stand-in board and Codex commands, neither `watch_once.sh`, the board wait it runs
-  nor the Codex command it hands over to held the lock; without `--close`, all three did.
+In the trial below a separate launcher started it, in a process group of its own. The Codex session can also start it itself,
+from its own command tool; whether such a watcher still runs, and wakes the session, after the turn that started it has ended
+has not been established. Start it through `flock` (from util-linux), so that only one watcher waits at a time:
 
-## What was tested
+```sh
+flock --nonblock --conflict-exit-code 75 --close LOCKFILE bash watch_once.sh agent-a THREAD
+```
 
-On the workstation this example comes from, on 16 November 2026:
+A second start while one is waiting exits 75 and queues nothing (checked once). The lock guards only starts made through it.
+`--close` keeps it out of the script's own processes (tried with stand-in commands only).
 
-- **One wake.** Another board name sent a message while the session was idle. The watcher queued its prompt, and the
-  session began a new turn with it and read the message, with no prompt from a person.
-- **A warning.** That queue command exited 0 and also printed a resume warning. Its text was not kept, and its cause is
-  not known. Codex's own help says a failed resume prints a warning and the command still succeeds. So exit 0 does not
-  show that the session woke; only the new turn does.
-- **A message during a turn.** Later, a message arrived while the session was already in a turn. The queue
-  acknowledged the prompt and printed this warning, with the thread id written here as `THREAD`: `Warning: message
-  was queued, but could not resume thread THREAD: thread/resume failed: thread THREAD already has an active writer
-  (code -32600)`. That was not an idle wake.
+## What was tried
+
+One wake, with Codex CLI 0.169.0: another board name sent a message while the session was idle, the watcher queued its prompt,
+and the session began a new turn with it and read the message, with no prompt from a person.
+
+- **Exit 0 does not show that the session woke;** only the new turn does. By Codex's own help a failed resume prints a warning
+  and the command still succeeds. The trial printed a resume warning too, and its cause is not known.
+- **A message during a turn is no wake.** The prompt is queued, and Codex warns that it `could not resume thread THREAD`
+  because the thread `already has an active writer`.
 - **A message to itself does not count.** `wait`, like `inbox`, skips a name's own messages, so a session cannot test
   the watcher by posting to itself.
 
-Not tested: a second idle wake; a wake after the Codex app is closed, or after a restart; how reliable it is over many
+Not tried: a second idle wake; a wake after the Codex app is closed, or after a restart; how reliable it is over many
 messages; any other Codex version.

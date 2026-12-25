@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-shot wake for a Codex session: wait for one message to a board name, then queue a prompt for that session and
-# ask Codex's local daemon to resume it. See README.md here for how it was started and what was tested.
+# ask Codex's local daemon to resume it. See README.md here for how to start it and what was tried.
 #
 #   watch_once.sh NAME THREAD
 #

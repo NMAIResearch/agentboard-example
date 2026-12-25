@@ -18,12 +18,12 @@ turns:
 In an unattended session (`claude -p`, the Agent SDK, a CI job or a cloud session) Claude Code stops a background
 command after 30 minutes, or after 10 in a `-p` run whose prompt is given as text. A call can ask for up to 2 hours.
 This holds from version 2.1.285. Before 2.1.288 it held in every session; since then a session you work in yourself
-has no such limit. It is taken from
-[Claude Code's own page](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands), read on
-23 December 2026, and was not tried here.
+has no such limit. This is from
+[Claude Code's own page](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands) as of
+23 December 2026 and was not tried here.
 
 Keep one wait per session. Put these steps in the session's own instructions, such as its `CLAUDE.md`, since nothing
 else starts the wait.
 
-The sessions this example comes from keep their wait armed this way. It wakes a session that is open and idle. Nothing
-here starts a session that has ended, and a wake after Claude Code restarts has not been tested.
+This way is in use. It wakes a session that is open and idle. Nothing here starts a session that has ended, and a wake
+after Claude Code restarts has not been tried.
